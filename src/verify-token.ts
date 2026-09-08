@@ -1,5 +1,6 @@
 import * as z from "zod";
 import { parseToken } from "./parse-token.js";
+import { preflightKeyBinding } from "./preflight-key-binding.js";
 import {
   checkInterruption,
   createRequestControl,
@@ -8,15 +9,14 @@ import {
 } from "./request-control.js";
 import { err, errorCause, ok, type Result } from "./result.js";
 import {
-  VerifiedEmailSchema,
   VerifyEmailTokenInputSchema,
   type VerifiedEmail,
   type VerifyEmailTokenInput,
 } from "./schemas.js";
 import { validateExpectedValues } from "./validate-expected-values.js";
+import { verifiedEmailFromIssuerToken } from "./verified-email.js";
 import { verifyDnsDelegationWithControl } from "./verify-dns-delegation.js";
 import { verifyIssuerSignatureWithControl } from "./verify-issuer-signature.js";
-import { verifyKeyBinding } from "./verify-key-binding.js";
 
 export async function verifyEmailToken(
   input: VerifyEmailTokenInput,
@@ -85,9 +85,30 @@ export async function verifyEmailToken(
     }
     if (!expected.ok) return expected;
 
+    const controlledPreflight = await runControlledOperation(
+      control,
+      null,
+      () => preflightKeyBinding({ token: expected.value }),
+    );
+    if (!controlledPreflight.ok) {
+      if ("interruption" in controlledPreflight) {
+        return interruptionResult(
+          "key-binding",
+          "Key-binding preflight",
+          controlledPreflight.interruption,
+        );
+      }
+      return invalidInput(
+        "Key binding could not be preflighted safely.",
+        controlledPreflight.cause,
+      );
+    }
+    const preflight = controlledPreflight.value;
+    if (!preflight.ok) return preflight;
+
     const delegated = await verifyDnsDelegationWithControl(
       {
-        token: expected.value,
+        token: preflight.value,
         resolveTxt: parsedInput.data.resolveTxt,
         timeoutMs: parsedInput.data.timeouts.resolveTxtMs,
       },
@@ -119,42 +140,16 @@ export async function verifyEmailToken(
       );
     }
     if (!issuerVerified.ok) return issuerVerified;
-
-    const controlledKeyBound = await runControlledOperation(control, null, () =>
-      verifyKeyBinding({ token: issuerVerified.value }),
-    );
-    if (!controlledKeyBound.ok) {
-      if ("interruption" in controlledKeyBound) {
-        return interruptionResult(
-          "key-binding",
-          "Key-binding verification",
-          controlledKeyBound.interruption,
-        );
-      }
-      return invalidInput(
-        "Key binding could not be verified safely.",
-        controlledKeyBound.cause,
-      );
-    }
-    const keyBound = controlledKeyBound.value;
-    if (!keyBound.ok) return keyBound;
-
-    const verifiedEmail = VerifiedEmailSchema.safeParse(keyBound.value);
-    if (!verifiedEmail.success) {
-      return invalidInput(
-        "The authenticated email result could not be represented safely.",
-        z.prettifyError(verifiedEmail.error),
-      );
-    }
+    const verifiedEmail = verifiedEmailFromIssuerToken(issuerVerified.value);
     const finalInterruption = checkInterruption(control);
     if (finalInterruption !== undefined) {
       return interruptionResult(
-        "key-binding",
-        "Verified result validation",
+        "issuer",
+        "Verified result finalization",
         finalInterruption,
       );
     }
-    return ok(verifiedEmail.data);
+    return ok(verifiedEmail);
   } catch (cause) {
     return invalidInput(
       "Email token verification could not complete safely.",

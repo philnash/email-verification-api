@@ -15,7 +15,6 @@ import {
   KbClaimsSchema,
   KbHeaderSchema,
   KeyBindingPreflightTokenSchema,
-  KeyBindingVerifiedTokenSchema,
   ParsedTokenSchema,
   PublicJwkSchema,
   ResolvedAddressSchema,
@@ -36,7 +35,6 @@ import {
   verifyDnsDelegation,
   verifyEmailToken,
   verifyIssuerSignature,
-  verifyKeyBinding,
 } from "../src/index.js";
 import type {
   DnsVerifiedToken,
@@ -51,7 +49,6 @@ import type {
   KbClaims,
   KbHeader,
   KeyBindingPreflightToken,
-  KeyBindingVerifiedToken,
   ParsedToken,
   PublicJwk,
   ResolvedAddress,
@@ -80,7 +77,6 @@ const publicSchemas = [
   KbClaimsSchema,
   KbHeaderSchema,
   KeyBindingPreflightTokenSchema,
-  KeyBindingVerifiedTokenSchema,
   ParsedTokenSchema,
   PublicJwkSchema,
   ResolvedAddressSchema,
@@ -104,7 +100,6 @@ const publicFunctions = [
   verifyDnsDelegation,
   verifyEmailToken,
   verifyIssuerSignature,
-  verifyKeyBinding,
 ];
 
 async function compilePublicApi(input: VerifyEmailTokenInput): Promise<void> {
@@ -173,7 +168,6 @@ type PublicTypes = readonly [
   KbClaims,
   KbHeader,
   KeyBindingPreflightToken,
-  KeyBindingVerifiedToken,
   ParsedToken,
   PublicJwk,
   ResolvedAddress,
@@ -212,6 +206,10 @@ void describe("public API", () => {
     assert.equal(publicApi.createRequestControl, undefined);
     // @ts-expect-error runControlledOperation is an internal primitive.
     assert.equal(publicApi.runControlledOperation, undefined);
+    // @ts-expect-error The pre-v1 final key-binding stage was replaced by preflight.
+    assert.equal(publicApi.verifyKeyBinding, undefined);
+    // @ts-expect-error The pre-v1 final key-binding schema was replaced by preflight.
+    assert.equal(publicApi.KeyBindingVerifiedTokenSchema, undefined);
     void compilePublicApi;
     void rejectIncompleteInputAtCompileTime;
     void acceptPublicTypes;

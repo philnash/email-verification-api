@@ -6,8 +6,7 @@ import { parseToken } from "../src/parse-token.js";
 import type { Result, VerificationErrorCode } from "../src/result.js";
 import {
   IssuerVerifiedTokenSchema,
-  KeyBindingVerifiedTokenSchema,
-  VerifiedEmailSchema,
+  KeyBindingPreflightTokenSchema,
   VerifyEmailTokenInputSchema,
   type VerifiedEmail,
 } from "../src/schemas.js";
@@ -58,6 +57,7 @@ function validInput(
 ) {
   const network = createFetchFixture(validRoutes(fixture));
   const dnsCalls: string[] = [];
+  const hostCalls: string[] = [];
   return {
     input: {
       token: fixture.token,
@@ -69,11 +69,15 @@ function validInput(
         dnsCalls.push(hostname);
         return Promise.resolve([["iss=accounts.example.com"]]);
       },
-      resolveHost: publicResolveHost,
+      resolveHost: (hostname: string) => {
+        hostCalls.push(hostname);
+        return publicResolveHost();
+      },
       fetch: network.fetch,
       ...overrides,
     },
     dnsCalls,
+    hostCalls,
     fetchCalls: network.calls,
   };
 }
@@ -86,11 +90,6 @@ function assertFailure(
   assert.equal(result.ok, false);
   assert.equal(result.error.stage, stage);
   assert.equal(result.error.code, code);
-}
-
-function replaceEvt(token: string, oldEvt: string, newEvt: string): string {
-  assert.equal(token.startsWith(oldEvt), true);
-  return `${newEvt}${token.slice(oldEvt.length)}`;
 }
 
 function mutateSignature(compact: string): string {
@@ -393,7 +392,7 @@ void describe("verifyEmailToken", () => {
     assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
   });
 
-  void it("checks cancellation after issuer verification before key binding", async () => {
+  void it("checks cancellation after issuer verification before finalization", async () => {
     const fixture = await createTokenFixture();
     const controller = new AbortController();
     const originalSafeParse = IssuerVerifiedTokenSchema.safeParse.bind(
@@ -458,52 +457,28 @@ void describe("verifyEmailToken", () => {
   void it("checks cancellation after asynchronous key-binding work", async () => {
     const fixture = await createTokenFixture();
     const controller = new AbortController();
-    const originalSafeParse = KeyBindingVerifiedTokenSchema.safeParse.bind(
-      KeyBindingVerifiedTokenSchema,
+    const { input, dnsCalls, hostCalls, fetchCalls } = validInput(fixture, {
+      signal: controller.signal,
+    });
+    const originalSafeParse = KeyBindingPreflightTokenSchema.safeParse.bind(
+      KeyBindingPreflightTokenSchema,
     );
-    KeyBindingVerifiedTokenSchema.safeParse = (value: unknown) => {
+    KeyBindingPreflightTokenSchema.safeParse = (value: unknown) => {
       const parsed = originalSafeParse(value);
       controller.abort("DO_NOT_EXPOSE");
       return parsed;
     };
 
     try {
-      const result = await verifyEmailToken({
-        ...validInput(fixture).input,
-        signal: controller.signal,
-      });
+      const result = await verifyEmailToken(input);
 
       assertFailure(result, "key-binding", "REQUEST_ABORTED");
+      assert.deepEqual(dnsCalls, []);
+      assert.deepEqual(hostCalls, []);
+      assert.deepEqual(fetchCalls, []);
       assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
     } finally {
-      KeyBindingVerifiedTokenSchema.safeParse = originalSafeParse;
-    }
-  });
-
-  void it("performs a final interruption checkpoint before success", async () => {
-    const fixture = await createTokenFixture();
-    const controller = new AbortController();
-    const originalSafeParse =
-      VerifiedEmailSchema.safeParse.bind(VerifiedEmailSchema);
-    let parseCalls = 0;
-    VerifiedEmailSchema.safeParse = (value: unknown) => {
-      parseCalls += 1;
-      const parsed = originalSafeParse(value);
-      if (parseCalls === 2) controller.abort("DO_NOT_EXPOSE");
-      return parsed;
-    };
-
-    try {
-      const result = await verifyEmailToken({
-        ...validInput(fixture).input,
-        signal: controller.signal,
-      });
-
-      assertFailure(result, "key-binding", "REQUEST_ABORTED");
-      assert.equal(parseCalls, 2);
-      assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
-    } finally {
-      VerifiedEmailSchema.safeParse = originalSafeParse;
+      KeyBindingPreflightTokenSchema.safeParse = originalSafeParse;
     }
   });
 
@@ -697,11 +672,9 @@ void describe("verifyEmailToken", () => {
 
   void it("propagates every issuer error code with ordered, bounded Fetch calls", async () => {
     const fixture = await createTokenFixture();
-    const invalidEvt = replaceEvt(
-      fixture.token,
-      fixture.evt,
-      mutateSignature(fixture.evt),
-    );
+    const invalidEvt = await fixture.rebuildToken({
+      evtCompact: mutateSignature(fixture.evt),
+    });
     const cases: readonly [
       string,
       Record<string, Response | (() => Response | Promise<Response>)>,
@@ -748,7 +721,7 @@ void describe("verifyEmailToken", () => {
         [metadataUrl],
       ],
       [
-        invalidEvt,
+        invalidEvt.token,
         validRoutes(fixture),
         "EVT_SIGNATURE_INVALID",
         [metadataUrl, jwksUrl],
@@ -778,7 +751,7 @@ void describe("verifyEmailToken", () => {
     assertFailure(result, "issuer", "METADATA_FETCH_FAILED");
   });
 
-  void it("propagates both key-binding errors only after DNS and issuer verification", async () => {
+  void it("rejects every key-binding failure before network access", async () => {
     const fixture = await createTokenFixture();
     const unrelatedHolder = await generateKeyPair("Ed25519");
     const badSignature = await fixture.rebuildToken({
@@ -792,12 +765,58 @@ void describe("verifyEmailToken", () => {
       [badSignature.token, "KB_SIGNATURE_INVALID"],
       [badHash.token, "SD_HASH_MISMATCH"],
     ] as const) {
-      const { input, dnsCalls, fetchCalls } = validInput(fixture, { token });
+      const { input, dnsCalls, hostCalls, fetchCalls } = validInput(fixture, {
+        token,
+      });
       const result = await verifyEmailToken(input);
 
       assertFailure(result, "key-binding", code);
-      assert.deepEqual(dnsCalls, ["_email-verification.example.com"]);
-      assert.deepEqual(fetchCalls, [metadataUrl, jwksUrl]);
+      assert.deepEqual(dnsCalls, []);
+      assert.deepEqual(hostCalls, []);
+      assert.deepEqual(fetchCalls, []);
     }
   });
+
+  void it("returns a key-binding failure before throwing network dependencies run", async () => {
+    const fixture = await createTokenFixture();
+    const unrelatedHolder = await generateKeyPair("Ed25519");
+    const badSignature = await fixture.rebuildToken({
+      kbSigningKey: unrelatedHolder.privateKey,
+    });
+    let dependencyCalls = 0;
+
+    const result = await verifyEmailToken({
+      ...validInput(fixture).input,
+      token: badSignature.token,
+      resolveTxt: () => {
+        dependencyCalls += 1;
+        throw new Error("DNS must not run");
+      },
+      resolveHost: () => {
+        dependencyCalls += 1;
+        throw new Error("hostname resolution must not run");
+      },
+      fetch: () => {
+        dependencyCalls += 1;
+        throw new Error("Fetch must not run");
+      },
+    });
+
+    assertFailure(result, "key-binding", "KB_SIGNATURE_INVALID");
+    assert.equal(dependencyCalls, 0);
+  });
+
+  for (const issuer of ["https://accounts.example.com/path", "localhost"]) {
+    void it(`rejects the issuer ${issuer} before network access`, async () => {
+      const fixture = await createTokenFixture({ issuer });
+      const { input, dnsCalls, hostCalls, fetchCalls } = validInput(fixture);
+
+      const result = await verifyEmailToken(input);
+
+      assertFailure(result, "key-binding", "INVALID_INPUT");
+      assert.deepEqual(dnsCalls, []);
+      assert.deepEqual(hostCalls, []);
+      assert.deepEqual(fetchCalls, []);
+    });
+  }
 });

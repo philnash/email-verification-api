@@ -29,7 +29,6 @@ export {
   KbClaimsSchema,
   KbHeaderSchema,
   KeyBindingPreflightTokenSchema,
-  KeyBindingVerifiedTokenSchema,
   ParsedTokenSchema,
   PublicJwkSchema,
   ResolvedAddressSchema,
@@ -51,7 +50,6 @@ export type {
   KbClaims,
   KbHeader,
   KeyBindingPreflightToken,
-  KeyBindingVerifiedToken,
   ParsedToken,
   PublicJwk,
   ResolvedAddress,
@@ -66,4 +64,3 @@ export { validateExpectedValues } from "./validate-expected-values.js";
 export { verifyDnsDelegation } from "./verify-dns-delegation.js";
 export { verifyEmailToken } from "./verify-token.js";
 export { verifyIssuerSignature } from "./verify-issuer-signature.js";
-export { verifyKeyBinding } from "./verify-key-binding.js";

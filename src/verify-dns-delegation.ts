@@ -12,7 +12,7 @@ import { containsAsciiWhitespaceOrControl } from "./security-text.js";
 import {
   AbortSignalSchema,
   DnsVerifiedTokenSchema,
-  ExpectedValuesValidatedTokenSchema,
+  KeyBindingPreflightTokenSchema,
   TimeoutMillisecondsSchema,
   type DnsVerifiedToken,
 } from "./schemas.js";
@@ -24,7 +24,7 @@ const ResolveTxtSchema = z.custom<ResolveTxt>(
 );
 
 const VerifyDnsDelegationInputSchema = z.object({
-  token: ExpectedValuesValidatedTokenSchema,
+  token: KeyBindingPreflightTokenSchema,
   resolveTxt: ResolveTxtSchema.optional().transform(
     (value) => value ?? defaultResolveTxt,
   ),
@@ -98,16 +98,17 @@ export async function verifyDnsDelegationWithControl(
     return interruptionResult("dns", "DNS verification", initialInterruption);
   }
 
-  const claimedIssuerResult = canonicalIssuer(token.token.evt.claims.iss);
-  if (!claimedIssuerResult.ok) {
-    return dnsError(
-      "ISSUER_MISMATCH",
-      "The EVT issuer is not a valid issuer hostname or HTTPS URL.",
-      claimedIssuerResult.error.cause,
+  const claimedIssuerResult = canonicalIssuer(token.token.token.evt.claims.iss);
+  if (!claimedIssuerResult.ok || claimedIssuerResult.value !== token.issuer) {
+    return invalidInput(
+      "DNS verification requires a preflight token with a consistent canonical issuer.",
+      claimedIssuerResult.ok ? undefined : claimedIssuerResult.error.cause,
     );
   }
 
-  const emailDomain = token.email.slice(token.email.lastIndexOf("@") + 1);
+  const emailDomain = token.token.email.slice(
+    token.token.email.lastIndexOf("@") + 1,
+  );
   const dnsTarget = `_email-verification.${emailDomain}`;
   const recordsResult = await resolveRecords(
     resolveTxt,
@@ -208,7 +209,7 @@ function parseInput(
     const result = VerifyDnsDelegationInputSchema.safeParse(input);
     if (!result.success) {
       return invalidInput(
-        "DNS verification requires an expected-values-validated token and optional TXT resolver, signal, and timeout.",
+        "DNS verification requires a key-binding-preflight token and optional TXT resolver, signal, and timeout.",
         result.error,
       );
     }
