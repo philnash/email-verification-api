@@ -256,13 +256,16 @@ type VerifiedEmail = {
 
 ## Verification order
 
-`verifyEmailToken()` performs all the required verifications of the token in the following order. If any stage fails the function returns with an error object that describes what failed.
+`verifyEmailToken()` is the main entry point. It performs the required verifications in the following order, with every local check that can fail completed before DNS or HTTP requests begin. If any stage fails, the function returns an error object that describes what failed.
 
 1. `parseToken()` validates the [SD-JWT token](https://curity.io/resources/learn/selective-disclosure-jwt/) and resolves disclosures.
 2. `validateExpectedValues()` rejects unexpected claims and stale tokens before network access.
-3. `verifyDnsDelegation()` confirms that the email domain delegates to the claimed issuer. That is, the email verification is correctly served by the URL listed as the `iss` property in the token payload.
-4. `verifyIssuerSignature()` retrieves metadata and [JWKS](https://stytch.com/blog/understanding-jwks/) from the issuer, then authenticates the EVT.
-5. `verifyKeyBinding()` uses the authenticated `cnf.jwk` to verify the KB-JWT and checks its `sd_hash`.
+3. `preflightKeyBinding()` verifies the KB-JWT signature and `sd_hash` using the holder key claimed by the EVT, and rejects an unsafe issuer before network access.
+4. `verifyDnsDelegation()` confirms that the email domain delegates to the claimed issuer. That is, the email verification is correctly served by the URL listed as the `iss` property in the token payload.
+5. `verifyIssuerSignature()` retrieves metadata and [JWKS](https://stytch.com/blog/understanding-jwks/) from the issuer, then authenticates the exact EVT and the `cnf.jwk` used during preflight.
+6. `verifyEmailToken()` returns the preflighted email values only after DNS delegation and issuer authentication both succeed.
+
+The holder key is only a claim when key-binding preflight runs. A successful preflight is therefore conditional, not proof that the email is verified. The result becomes trusted only after the later DNS and issuer-signature stages authenticate the EVT that supplied that exact key.
 
 ## Errors and Results
 
