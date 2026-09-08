@@ -238,6 +238,11 @@ export const ExpectedValuesValidatedTokenSchema = z.object({
   nowEpochSeconds: epochSeconds,
 });
 
+export const KeyBindingPreflightTokenSchema = z.object({
+  token: ExpectedValuesValidatedTokenSchema,
+  issuer: nonempty,
+});
+
 export const DnsVerifiedTokenSchema = z.object({
   token: ExpectedValuesValidatedTokenSchema,
   issuer: nonempty,
@@ -307,6 +312,9 @@ export type KbClaims = z.infer<typeof KbClaimsSchema>;
 export type ParsedToken = z.infer<typeof ParsedTokenSchema>;
 export type ExpectedValuesValidatedToken = z.infer<
   typeof ExpectedValuesValidatedTokenSchema
+>;
+export type KeyBindingPreflightToken = z.infer<
+  typeof KeyBindingPreflightTokenSchema
 >;
 export type DnsVerifiedToken = z.infer<typeof DnsVerifiedTokenSchema>;
 export type IssuerMetadata = z.infer<typeof IssuerMetadataSchema>;
