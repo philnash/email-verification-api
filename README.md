@@ -263,7 +263,8 @@ type VerifiedEmail = {
 3. `preflightKeyBinding()` verifies the KB-JWT signature and `sd_hash` using the holder key claimed by the EVT, and rejects an unsafe issuer before network access.
 4. `verifyDnsDelegation()` confirms that the email domain delegates to the claimed issuer. That is, the email verification is correctly served by the URL listed as the `iss` property in the token payload.
 5. `verifyIssuerSignature()` retrieves metadata and [JWKS](https://stytch.com/blog/understanding-jwks/) from the issuer, then authenticates the exact EVT and the `cnf.jwk` used during preflight.
-6. `verifyEmailToken()` returns the preflighted email values only after DNS delegation and issuer authentication both succeed.
+
+After these stages succeed, `verifyEmailToken()` returns the verified email result.
 
 The holder key is only a claim when key-binding preflight runs. A successful preflight is therefore conditional, not proof that the email is verified. The result becomes trusted only after the later DNS and issuer-signature stages authenticate the EVT that supplied that exact key.
 
