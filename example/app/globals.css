@@ -1,18 +1,18 @@
 @import "tailwindcss";
 
 :root {
-  color-scheme: light;
-  --background: #ffffff;
-  --foreground: #171717;
-  --muted: #6b7280;
-  --border: #d4d4d8;
-  --surface: #fafafa;
-  --control-background: #e4e4e7;
-  --accent: #2563eb;
-  --accent-foreground: #ffffff;
-  --success: #15803d;
-  --danger: #b91c1c;
-  --focus-ring: #2563eb;
+  color-scheme: dark;
+  --background: #0a0a0a;
+  --foreground: #ededed;
+  --muted: #a1a1aa;
+  --border: #27272a;
+  --surface: #131316;
+  --control-background: #1c1c1f;
+  --accent: #60a5fa;
+  --accent-foreground: #0a0a0a;
+  --success: #4ade80;
+  --danger: #f87171;
+  --focus-ring: #60a5fa;
 }
 
 @theme inline {
@@ -23,23 +23,6 @@
     ui-monospace, Menlo, Monaco, "Cascadia Mono", "Segoe UI Mono",
     "Roboto Mono", "Oxygen Mono", "Ubuntu Mono", "Source Code Pro", "Fira Mono",
     "Droid Sans Mono", "Consolas", "Courier New", monospace;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --background: #0a0a0a;
-    --foreground: #ededed;
-    --muted: #a1a1aa;
-    --border: #27272a;
-    --surface: #131316;
-    --control-background: #1c1c1f;
-    --accent: #60a5fa;
-    --accent-foreground: #0a0a0a;
-    --success: #4ade80;
-    --danger: #f87171;
-    --focus-ring: #60a5fa;
-  }
 }
 
 * {

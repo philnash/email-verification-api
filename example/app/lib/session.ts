@@ -8,7 +8,7 @@ import { SignJWT, jwtVerify } from "jose";
 const SESSION_COOKIE_NAME = "session";
 const SESSION_DURATION_SECONDS = 10 * 60; // 10 minutes: long enough to fill in a form, short enough to keep the nonce fresh
 
-function getSecretKey() {
+export function getSecretKey() {
   const secret = process.env.SESSION_SECRET;
   if (!secret) {
     throw new Error("SESSION_SECRET environment variable is not set");
