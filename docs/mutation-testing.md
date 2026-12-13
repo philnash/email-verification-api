@@ -29,12 +29,15 @@ aborted signal at settlement.
 
 ## Equivalent mutations
 
-The remaining 13 reviewed survivors preserve behaviour under the current
+The remaining 14 reviewed survivors preserve behaviour under the current
 input constraints.
 
 - Hashing a string directly or converting it to a UTF-8 buffer produces the same bytes (2).
 - Preflight builds validated outputs and constrains the signing algorithm before JOSE verification (3).
-- The interruption sentinel's properties are unread, and registration cleanup only runs with a signal (3).
+- The interruption sentinel's properties are unread, and registration cleanup only runs with a signal (4 including the check below).
+  The cached interruption is only set by caller abort. For a native abort,
+  the preceding signal check already returns `"aborted"` before the cached
+  value is read.
 - Issuer verification already validates the output components, URL targets and signing algorithm. Invalid URL construction is caught, and the outer operation handles aborts during JSON parsing (5).
 
 Mutations without coverage are a separate category. They include defensive
