@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { generateKeyPair, exportJWK } from "jose";
 import { parseToken } from "../src/parse-token.js";
+import { preflightKeyBinding } from "../src/preflight-key-binding.js";
 import type { Result, VerificationErrorCode } from "../src/result.js";
 import type { DnsVerifiedToken, PublicJwk } from "../src/schemas.js";
 import {
@@ -109,8 +110,10 @@ async function createDnsVerifiedToken(
     now: () => nowEpochSeconds * 1_000,
   });
   assert.equal(validated.ok, true);
+  const preflight = await preflightKeyBinding({ token: validated.value });
+  assert.equal(preflight.ok, true);
   const delegated = await verifyDnsDelegation({
-    token: validated.value,
+    token: preflight.value,
     resolveTxt: () => {
       const issuer = canonicalIssuer(parsed.value.evt.claims.iss);
       assert.equal(issuer.ok, true);
@@ -147,11 +150,6 @@ function mutateCompactPart(
   if (part === undefined) assert.fail("Compact token part is missing.");
   parts[partIndex] = mutate(part);
   return parts.join(".");
-}
-
-function replaceEvt(token: string, oldEvt: string, newEvt: string): string {
-  assert.equal(token.startsWith(oldEvt), true);
-  return `${newEvt}${token.slice(oldEvt.length)}`;
 }
 
 function rejectWith(reason: unknown) {
@@ -878,52 +876,6 @@ void describe("verifyIssuerSignature", () => {
     assert.deepEqual(network.calls, [metadataUrl]);
   });
 
-  void it("rejects unsafe issuer hostnames before resolution or Fetch", async () => {
-    const fixture = await createTokenFixture();
-    const unsafeIssuers = [
-      "https://127.0.0.1",
-      "https://127.1",
-      "https://2130706433",
-      "https://0x7f000001",
-      "https://0x08080808",
-      "localhost",
-      "auth.localhost",
-      "printer.local",
-      "router.home.arpa",
-      "intranet",
-    ];
-
-    for (const issuer of unsafeIssuers) {
-      const rebuilt = await fixture.rebuildToken({
-        evtPayload: {
-          iss: issuer,
-          iat: fixture.evtIssuedAt,
-          cnf: { jwk: fixture.holderPublicJwk },
-          email: fixture.email,
-          email_verified: true,
-        },
-      });
-      const token = await createDnsVerifiedToken(rebuilt.token, fixture);
-      let resolveCalls = 0;
-      let fetchCalls = 0;
-      const result = await verifyIssuerSignature({
-        token,
-        resolveHost: () => {
-          resolveCalls += 1;
-          return publicResolveHost();
-        },
-        fetch: () => {
-          fetchCalls += 1;
-          return Promise.resolve(jsonResponse(metadata()));
-        },
-      });
-
-      assertIssuerError(result, "METADATA_INVALID");
-      assert.equal(resolveCalls, 0);
-      assert.equal(fetchCalls, 0);
-    }
-  });
-
   void it("defaults an absent algorithm list to EdDSA", async () => {
     const { fixture, token } = await createDnsVerifiedFixture();
     const network = createFetchFixture({
@@ -1559,8 +1511,8 @@ void describe("verifyIssuerSignature", () => {
     ];
 
     for (const evt of tamperedEvts) {
-      const compactToken = replaceEvt(fixture.token, fixture.evt, evt);
-      const token = await createDnsVerifiedToken(compactToken, fixture);
+      const rebuilt = await fixture.rebuildToken({ evtCompact: evt });
+      const token = await createDnsVerifiedToken(rebuilt.token, fixture);
       const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
       const result = await verifyIssuerSignature({
         token,
@@ -1592,8 +1544,8 @@ void describe("verifyIssuerSignature", () => {
       const evt = mutateCompactPart(fixture.evt, 0, () =>
         encodeHeader(testCase.header),
       );
-      const compactToken = replaceEvt(fixture.token, fixture.evt, evt);
-      const token = await createDnsVerifiedToken(compactToken, fixture);
+      const rebuilt = await fixture.rebuildToken({ evtCompact: evt });
+      const token = await createDnsVerifiedToken(rebuilt.token, fixture);
       const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
       const result = await verifyIssuerSignature({
         token,
@@ -1622,7 +1574,7 @@ void describe("verifyIssuerSignature", () => {
 
     assert.equal(result.ok, true);
     assert.equal(
-      result.value.token.token.token.evt.claims["example_claim"],
+      result.value.token.token.token.token.evt.claims["example_claim"],
       "preserved",
     );
   });
@@ -1676,22 +1628,8 @@ void describe("verifyIssuerSignature", () => {
   void it("rejects caller-supplied parsed claims that differ from the compact EVT", async () => {
     const { fixture, token } = await createDnsVerifiedFixture();
     const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
-    const fabricatedToken = {
-      ...token,
-      token: {
-        ...token.token,
-        token: {
-          ...token.token.token,
-          evt: {
-            ...token.token.token.evt,
-            claims: {
-              ...token.token.token.evt.claims,
-              email: "attacker@example.com",
-            },
-          },
-        },
-      },
-    };
+    const fabricatedToken = structuredClone(token);
+    fabricatedToken.token.token.token.evt.claims.email = "attacker@example.com";
 
     const result = await verifyIssuerSignature({
       token: fabricatedToken,
@@ -1707,23 +1645,12 @@ void describe("verifyIssuerSignature", () => {
     const unrelatedFixture = await createTokenFixture();
     const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
     const fabricatedClaims = {
-      ...token.token.token.evt.claims,
+      ...token.token.token.token.evt.claims,
       cnf: { jwk: unrelatedFixture.holderPublicJwk },
     };
-    const fabricatedToken = {
-      ...token,
-      token: {
-        ...token.token,
-        token: {
-          ...token.token.token,
-          evt: {
-            ...token.token.token.evt,
-            rawClaims: fabricatedClaims,
-            claims: fabricatedClaims,
-          },
-        },
-      },
-    };
+    const fabricatedToken = structuredClone(token);
+    fabricatedToken.token.token.token.evt.rawClaims = fabricatedClaims;
+    fabricatedToken.token.token.token.evt.claims = fabricatedClaims;
 
     const result = await verifyIssuerSignature({
       token: fabricatedToken,
@@ -1755,26 +1682,11 @@ void describe("verifyIssuerSignature", () => {
         },
       },
     );
-    const hostileToken = {
-      ...token,
-      token: {
-        ...token.token,
-        token: {
-          ...token.token.token,
-          evt: {
-            ...token.token.token.evt,
-            rawClaims: {
-              ...token.token.token.evt.rawClaims,
-              example_extension: hostileExtension,
-            },
-            claims: {
-              ...token.token.token.evt.claims,
-              example_extension: hostileExtension,
-            },
-          },
-        },
-      },
-    };
+    const hostileToken = structuredClone(token);
+    hostileToken.token.token.token.evt.rawClaims["example_extension"] =
+      hostileExtension;
+    hostileToken.token.token.token.evt.claims["example_extension"] =
+      hostileExtension;
     const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
 
     const result = await verifyIssuerSignature({
@@ -1788,21 +1700,35 @@ void describe("verifyIssuerSignature", () => {
 
   void it("preserves expected-value and DNS invariants after reparsing", async () => {
     const { fixture, token } = await createDnsVerifiedFixture();
+    const wrongEmail = structuredClone(token);
+    wrongEmail.token.token.email = "attacker@example.com";
+    const wrongPreflightIssuer = structuredClone(token);
+    wrongPreflightIssuer.token.issuer = "attacker.example.com";
+    const wrongDnsIssuer = structuredClone(token);
+    wrongDnsIssuer.issuer = "attacker.example.com";
+    const wrongHash = structuredClone(token);
+    wrongHash.token.token.token.kb.claims.sd_hash =
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const fabricatedTokens = [
-      {
-        ...token,
-        token: { ...token.token, email: "attacker@example.com" },
-      },
-      { ...token, issuer: "attacker.example.com" },
+      wrongEmail,
+      wrongPreflightIssuer,
+      wrongDnsIssuer,
+      wrongHash,
     ];
 
     for (const fabricatedToken of fabricatedTokens) {
       const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
+      let resolveCalls = 0;
       const result = await verifyIssuerSignature({
         token: fabricatedToken,
         fetch: network.fetch,
+        resolveHost: () => {
+          resolveCalls += 1;
+          return publicResolveHost();
+        },
       });
       assertIssuerError(result, "INVALID_INPUT");
+      assert.equal(resolveCalls, 0);
       assert.deepEqual(network.calls, []);
     }
   });

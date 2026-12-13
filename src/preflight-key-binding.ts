@@ -4,168 +4,143 @@ import { base64UrlToUint8Array, uint8ArrayToBase64Url } from "@sd-jwt/core";
 import { compactVerify, importJWK, type JWK } from "jose";
 import * as z from "zod";
 import { hashFunction } from "./hash.js";
+import { isSafeNetworkHostname } from "./network-safety.js";
 import { parseToken } from "./parse-token.js";
 import { err, errorCause, ok, type Result } from "./result.js";
-import { containsAsciiWhitespaceOrControl } from "./security-text.js";
 import {
-  IssuerVerifiedTokenSchema,
-  KeyBindingVerifiedTokenSchema,
-  type IssuerVerifiedToken,
-  type KeyBindingVerifiedToken,
+  ExpectedValuesValidatedTokenSchema,
+  KeyBindingPreflightTokenSchema,
+  VerifiedEmailSchema,
+  type ExpectedValuesValidatedToken,
+  type KeyBindingPreflightToken,
   type ParsedToken,
   type PublicJwk,
 } from "./schemas.js";
+import { validateExpectedValues } from "./validate-expected-values.js";
 import { canonicalIssuer } from "./verify-dns-delegation.js";
 
-const VerifyKeyBindingInputSchema = z.object({
-  token: IssuerVerifiedTokenSchema,
+const PreflightKeyBindingInputSchema = z.object({
+  token: ExpectedValuesValidatedTokenSchema,
 });
 
-export async function verifyKeyBinding(
+export async function preflightKeyBinding(
   input: unknown,
-): Promise<Result<KeyBindingVerifiedToken>> {
+): Promise<Result<KeyBindingPreflightToken>> {
   const inputResult = parseInput(input);
   if (!inputResult.ok) return inputResult;
 
-  const token = inputResult.value.token;
-  const parsedTokenResult = await reparseExactToken(token);
-  if (!parsedTokenResult.ok) return parsedTokenResult;
-  const parsedToken = parsedTokenResult.value;
+  const reconstructed = await reconstructExpectedValues(
+    inputResult.value.token,
+  );
+  if (!reconstructed.ok) return reconstructed;
+  const token = reconstructed.value;
 
-  const signatureResult = await verifyHolderSignature(parsedToken);
-  if (!signatureResult.ok) return signatureResult;
-
-  const hashResult = await verifyPresentationHash(parsedToken);
-  if (!hashResult.ok) return hashResult;
-
-  const issuerResult = canonicalAuthenticatedIssuer(parsedToken);
-  if (!issuerResult.ok) return issuerResult;
-  const audienceResult = canonicalAuthenticatedAudience(parsedToken);
-  if (!audienceResult.ok) return audienceResult;
-
-  try {
-    const result = KeyBindingVerifiedTokenSchema.safeParse({
-      email: parsedToken.evt.claims.email,
-      issuer: issuerResult.value,
-      audience: audienceResult.value,
-      issuedAt: {
-        evt: parsedToken.evt.claims.iat,
-        keyBinding: parsedToken.kb.claims.iat,
-      },
-      claims: parsedToken.evt.claims,
-    });
-    if (!result.success) {
-      return keyBindingError(
-        "INVALID_INPUT",
-        "The key-binding-verified token could not be represented safely.",
-      );
-    }
-    return ok(result.data);
-  } catch (cause) {
+  const issuerResult = canonicalIssuer(token.token.evt.claims.iss);
+  if (!issuerResult.ok || !isSafeNetworkHostname(issuerResult.value)) {
     return keyBindingError(
       "INVALID_INPUT",
-      "The key-binding-verified token could not be represented safely.",
-      cause,
+      "The claimed EVT issuer is not permitted for verification.",
     );
   }
+
+  const signatureResult = await verifyHolderSignature(token.token);
+  if (!signatureResult.ok) return signatureResult;
+
+  const hashResult = await verifyPresentationHash(token.token);
+  if (!hashResult.ok) return hashResult;
+
+  const prospectiveResult = VerifiedEmailSchema.safeParse({
+    email: token.token.evt.claims.email,
+    issuer: issuerResult.value,
+    audience: token.audience,
+    issuedAt: {
+      evt: token.token.evt.claims.iat,
+      keyBinding: token.token.kb.claims.iat,
+    },
+    claims: token.token.evt.claims,
+  });
+  if (!prospectiveResult.success) {
+    return keyBindingError(
+      "INVALID_INPUT",
+      "The prospective verified email could not be represented safely.",
+    );
+  }
+
+  const result = KeyBindingPreflightTokenSchema.safeParse({
+    token,
+    issuer: issuerResult.value,
+  });
+  if (!result.success) {
+    return keyBindingError(
+      "INVALID_INPUT",
+      "The key-binding preflight token could not be represented safely.",
+    );
+  }
+  return ok(result.data);
 }
 
 function parseInput(
   input: unknown,
-): Result<z.infer<typeof VerifyKeyBindingInputSchema>> {
+): Result<z.infer<typeof PreflightKeyBindingInputSchema>> {
   try {
-    const result = VerifyKeyBindingInputSchema.safeParse(input);
-    if (!result.success) {
-      return keyBindingError(
-        "INVALID_INPUT",
-        "Key-binding verification requires an issuer-verified token.",
-      );
-    }
-    return ok(result.data);
+    const result = PreflightKeyBindingInputSchema.safeParse(input);
+    return result.success
+      ? ok(result.data)
+      : keyBindingError(
+          "INVALID_INPUT",
+          "Key-binding preflight requires an expected-values-validated token.",
+          result.error,
+        );
   } catch (cause) {
     return keyBindingError(
       "INVALID_INPUT",
-      "Key-binding verification input could not be read safely.",
+      "Key-binding preflight input could not be read safely.",
       cause,
     );
   }
 }
 
-async function reparseExactToken(
-  token: IssuerVerifiedToken,
-): Promise<Result<ParsedToken>> {
-  const stagedToken = token.token.token.token;
-  let parsedResult: Awaited<ReturnType<typeof parseToken>>;
-  try {
-    parsedResult = await parseToken(stagedToken.token);
-  } catch (cause) {
-    return keyBindingError(
-      "INVALID_INPUT",
-      "The exact token presentation could not be parsed safely.",
-      cause,
-    );
-  }
-
+async function reconstructExpectedValues(
+  supplied: ExpectedValuesValidatedToken,
+): Promise<Result<ExpectedValuesValidatedToken>> {
+  const parsedResult = await parseToken(supplied.token.token);
   if (!parsedResult.ok) {
     return keyBindingError(
       "INVALID_INPUT",
-      "The issuer-verified token does not match its exact presentation.",
+      "The exact token presentation could not be parsed safely.",
+    );
+  }
+
+  const reconstructed = validateExpectedValues({
+    token: parsedResult.value,
+    email: supplied.email,
+    nonce: parsedResult.value.kb.claims.nonce,
+    audience: supplied.audience,
+    maxTokenAgeSeconds: supplied.maxTokenAgeSeconds,
+    clockToleranceSeconds: supplied.clockToleranceSeconds,
+    now: () => supplied.nowEpochSeconds * 1_000,
+  });
+  if (!reconstructed.ok) {
+    return keyBindingError(
+      "INVALID_INPUT",
+      "The exact token does not preserve expected-value validation.",
     );
   }
 
   try {
-    if (!isDeepStrictEqual(parsedResult.value, stagedToken)) {
-      return keyBindingError(
-        "INVALID_INPUT",
-        "The issuer-verified token does not match its exact presentation.",
-      );
-    }
+    return isDeepStrictEqual(reconstructed.value, supplied)
+      ? ok(reconstructed.value)
+      : keyBindingError(
+          "INVALID_INPUT",
+          "The expected-values token does not match its exact presentation.",
+        );
   } catch (cause) {
     return keyBindingError(
       "INVALID_INPUT",
-      "The issuer-verified token could not be compared safely with its exact presentation.",
+      "The expected-values token could not be compared safely.",
       cause,
     );
   }
-
-  return ok(parsedResult.value);
-}
-
-function canonicalAuthenticatedIssuer(token: ParsedToken): Result<string> {
-  const result = canonicalIssuer(token.evt.claims.iss);
-  if (!result.ok) {
-    return keyBindingError(
-      "INVALID_INPUT",
-      "The authenticated EVT issuer is invalid.",
-    );
-  }
-  return result;
-}
-
-function canonicalAuthenticatedAudience(token: ParsedToken): Result<string> {
-  if (containsAsciiWhitespaceOrControl(token.kb.claims.aud)) {
-    return invalidAuthenticatedAudience();
-  }
-
-  try {
-    const audience = new URL(token.kb.claims.aud);
-    if (
-      (audience.protocol !== "https:" && audience.protocol !== "http:") ||
-      audience.href !== `${audience.origin}/`
-    ) {
-      return invalidAuthenticatedAudience();
-    }
-    return ok(audience.origin);
-  } catch {
-    return invalidAuthenticatedAudience();
-  }
-}
-
-function invalidAuthenticatedAudience(): Result<never> {
-  return keyBindingError(
-    "INVALID_INPUT",
-    "The authenticated KB-JWT audience is not an HTTP(S) origin.",
-  );
 }
 
 async function verifyHolderSignature(
@@ -176,7 +151,7 @@ async function verifyHolderSignature(
   if (!isHolderKeyAllowed(holderJwk, algorithm)) {
     return keyBindingError(
       "KB_SIGNATURE_INVALID",
-      "The authenticated holder key is not compatible with the KB-JWT algorithm.",
+      "The claimed holder key is not compatible with the KB-JWT algorithm.",
     );
   }
 
@@ -186,7 +161,7 @@ async function verifyHolderSignature(
   } catch (cause) {
     return keyBindingError(
       "KB_SIGNATURE_INVALID",
-      "The authenticated holder JWK contains invalid cryptographic key material.",
+      "The claimed holder JWK contains invalid cryptographic key material.",
       cause,
     );
   }

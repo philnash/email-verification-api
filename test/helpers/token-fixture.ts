@@ -24,6 +24,7 @@ export interface TokenFixtureOptions {
 }
 
 export interface RebuildTokenOptions {
+  evtCompact?: string;
   evtPayload?: Record<string, unknown>;
   evtHeader?: CompactJWSHeaderParameters;
   kbPayload?: Record<string, unknown>;
@@ -77,11 +78,13 @@ export async function createTokenFixture(options: TokenFixtureOptions = {}) {
   };
 
   const rebuildToken = async (rebuildOptions: RebuildTokenOptions = {}) => {
-    const evt = await signCompact(
-      rebuildOptions.evtPayload ?? payload,
-      rebuildOptions.evtHeader ?? defaultEvtHeader,
-      issuerKeys.privateKey,
-    );
+    const evt =
+      rebuildOptions.evtCompact ??
+      (await signCompact(
+        rebuildOptions.evtPayload ?? payload,
+        rebuildOptions.evtHeader ?? defaultEvtHeader,
+        issuerKeys.privateKey,
+      ));
     const encodedDisclosures = disclosures.map((value) => `${value}~`).join("");
     const presentation = `${evt}~${encodedDisclosures}`;
     const sdHash = uint8ArrayToBase64Url(

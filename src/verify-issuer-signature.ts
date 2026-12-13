@@ -5,7 +5,7 @@ import {
   isSafeNetworkHostname,
   validateResolvedAddresses,
 } from "./network-safety.js";
-import { parseToken } from "./parse-token.js";
+import { preflightKeyBinding } from "./preflight-key-binding.js";
 import {
   checkInterruption,
   createRequestControl,
@@ -24,14 +24,13 @@ import {
   JsonWebKeySetSchema,
   ResolveHostSchema,
   TimeoutMillisecondsSchema,
+  type DnsVerifiedToken,
   type IssuerMetadata,
   type IssuerVerifiedToken,
   type JsonWebKeySet,
   type PublicJwk,
   type ResolveHost,
 } from "./schemas.js";
-import { validateExpectedValues } from "./validate-expected-values.js";
-import { canonicalIssuer } from "./verify-dns-delegation.js";
 
 const MAXIMUM_MATCHING_KEYS = 10;
 
@@ -76,12 +75,35 @@ export async function verifyIssuerSignature(
   if (!inputResult.ok) return inputResult;
 
   const { signal } = inputResult.value;
+  const control = createRequestControl({
+    ...(signal === undefined ? {} : { signal }),
+    timeoutMs: null,
+  });
+  const controlledRevalidation = await runControlledOperation(
+    control,
+    null,
+    () => revalidateDnsVerifiedToken(inputResult.value.token),
+  );
+  if (!controlledRevalidation.ok) {
+    if ("interruption" in controlledRevalidation) {
+      return interruptionResult(
+        "issuer",
+        "Issuer token preflight revalidation",
+        controlledRevalidation.interruption,
+      );
+    }
+    return issuerError(
+      "INVALID_INPUT",
+      "The DNS-verified token could not be revalidated safely.",
+      controlledRevalidation.cause,
+    );
+  }
+  const reconstructed = controlledRevalidation.value;
+  if (!reconstructed.ok) return reconstructed;
+
   return verifyIssuerSignatureWithControl(
-    inputResult.value,
-    createRequestControl({
-      ...(signal === undefined ? {} : { signal }),
-      timeoutMs: null,
-    }),
+    { ...inputResult.value, token: reconstructed.value },
+    control,
   );
 }
 
@@ -105,53 +127,15 @@ export async function verifyIssuerSignatureWithControl(
       initialInterruption,
     );
   }
-  const canonicalIssuerResult = canonicalIssuer(inputToken.issuer);
-  if (
-    !canonicalIssuerResult.ok ||
-    canonicalIssuerResult.value !== inputToken.issuer
-  ) {
-    return issuerError(
-      "INVALID_INPUT",
-      "Issuer verification requires a canonical DNS-verified issuer hostname.",
-    );
-  }
-  if (!isSafeNetworkHostname(inputToken.issuer)) {
-    return issuerError(
-      "METADATA_INVALID",
-      "The issuer hostname is not permitted for network access.",
-    );
-  }
-
-  const controlledAuthenticatedToken = await runControlledOperation(
-    control,
-    null,
-    () => reparseDnsVerifiedToken(inputToken),
-  );
-  if (!controlledAuthenticatedToken.ok) {
-    if ("interruption" in controlledAuthenticatedToken) {
-      return interruptionResult(
-        "issuer",
-        "Issuer token parsing",
-        controlledAuthenticatedToken.interruption,
-      );
-    }
-    return issuerError(
-      "INVALID_INPUT",
-      "The exact token presentation could not be parsed safely.",
-      controlledAuthenticatedToken.cause,
-    );
-  }
-  const authenticatedTokenResult = controlledAuthenticatedToken.value;
-  if (!authenticatedTokenResult.ok) return authenticatedTokenResult;
-  const token = authenticatedTokenResult.value;
-
-  const metadataUrl = `https://${token.issuer}/.well-known/email-verification`;
+  const preflight = inputToken.token;
+  const parsedToken = preflight.token.token;
+  const metadataUrl = `https://${inputToken.issuer}/.well-known/email-verification`;
 
   const metadataDocument = await fetchJsonDocument({
     control,
     fetch,
     url: metadataUrl,
-    issuer: token.issuer,
+    issuer: inputToken.issuer,
     kind: "metadata",
     resolveHost,
     resolveHostTimeoutMs,
@@ -171,7 +155,7 @@ export async function verifyIssuerSignatureWithControl(
   if (!metadataResult.ok) return metadataResult;
   const metadata = metadataResult.value;
 
-  const algorithm = token.token.token.evt.header.alg;
+  const algorithm = parsedToken.evt.header.alg;
   if (!metadata.signing_alg_values_supported.includes(algorithm)) {
     return issuerError(
       "ALGORITHM_UNSUPPORTED",
@@ -183,7 +167,7 @@ export async function verifyIssuerSignatureWithControl(
     control,
     fetch,
     url: metadata.jwks_uri,
-    issuer: token.issuer,
+    issuer: inputToken.issuer,
     kind: "JWKS",
     resolveHost,
     resolveHostTimeoutMs,
@@ -204,9 +188,9 @@ export async function verifyIssuerSignatureWithControl(
 
   const controlledSignature = await runControlledOperation(control, null, () =>
     verifyEvtSignature(
-      token.token.token.evt.compact,
+      parsedToken.evt.compact,
       algorithm,
-      token.token.token.evt.header.kid,
+      parsedToken.evt.header.kid,
       jwksResult.value,
     ),
   );
@@ -229,7 +213,7 @@ export async function verifyIssuerSignatureWithControl(
 
   try {
     const verifiedResult = IssuerVerifiedTokenSchema.safeParse({
-      token,
+      token: inputToken,
       metadata,
     });
     const finalInterruption = checkInterruption(control);
@@ -531,95 +515,47 @@ async function resolveNetworkTarget(
   return ok(true);
 }
 
-async function reparseDnsVerifiedToken(
-  token: z.infer<typeof DnsVerifiedTokenSchema>,
-): Promise<Result<z.infer<typeof DnsVerifiedTokenSchema>>> {
-  let parsedResult: Awaited<ReturnType<typeof parseToken>>;
-  try {
-    parsedResult = await parseToken(token.token.token.token);
-  } catch (cause) {
-    return issuerError(
-      "INVALID_INPUT",
-      "The exact token presentation could not be parsed safely.",
-      cause,
-    );
-  }
-
-  if (!parsedResult.ok) {
-    return issuerError(
-      "INVALID_INPUT",
-      "The parsed token does not match the exact token presentation.",
-    );
-  }
-
-  const parsedTokenMatches = safeDeepStrictEqual(
-    parsedResult.value,
-    token.token.token,
-    "The parsed token could not be compared safely with the exact token presentation.",
-  );
-  if (!parsedTokenMatches.ok) return parsedTokenMatches;
-  if (!parsedTokenMatches.value) {
-    return issuerError(
-      "INVALID_INPUT",
-      "The parsed token does not match the exact token presentation.",
-    );
-  }
-
-  const expectedValuesResult = validateExpectedValues({
-    token: parsedResult.value,
-    email: token.token.email,
-    nonce: parsedResult.value.kb.claims.nonce,
-    audience: token.token.audience,
-    maxTokenAgeSeconds: token.token.maxTokenAgeSeconds,
-    clockToleranceSeconds: token.token.clockToleranceSeconds,
-    now: () => token.token.nowEpochSeconds * 1_000,
+async function revalidateDnsVerifiedToken(
+  supplied: DnsVerifiedToken,
+): Promise<Result<DnsVerifiedToken>> {
+  const preflightResult = await preflightKeyBinding({
+    token: supplied.token.token,
   });
-  if (!expectedValuesResult.ok) {
+  if (!preflightResult.ok) {
     return issuerError(
       "INVALID_INPUT",
-      "The reparsed token does not preserve expected-value validation.",
+      "The DNS-verified token does not preserve key-binding preflight.",
     );
   }
 
-  const expectedValuesMatch = safeDeepStrictEqual(
-    expectedValuesResult.value,
-    token.token,
-    "Expected-value invariants could not be compared safely.",
+  const matches = safeDeepStrictEqual(
+    preflightResult.value,
+    supplied.token,
+    "Key-binding preflight invariants could not be compared safely.",
   );
-  if (!expectedValuesMatch.ok) return expectedValuesMatch;
-  if (!expectedValuesMatch.value) {
+  if (!matches.ok) return matches;
+  if (!matches.value || supplied.issuer !== preflightResult.value.issuer) {
     return issuerError(
       "INVALID_INPUT",
-      "The reparsed token does not preserve expected-value validation.",
-    );
-  }
-
-  const claimedIssuerResult = canonicalIssuer(
-    parsedResult.value.evt.claims.iss,
-  );
-  if (!claimedIssuerResult.ok || claimedIssuerResult.value !== token.issuer) {
-    return issuerError(
-      "INVALID_INPUT",
-      "The reparsed EVT issuer does not match the DNS-verified issuer.",
+      "The DNS-verified token is inconsistent with key-binding preflight.",
     );
   }
 
   try {
-    const authenticatedResult = DnsVerifiedTokenSchema.safeParse({
-      issuer: claimedIssuerResult.value,
-      token: expectedValuesResult.value,
+    const result = DnsVerifiedTokenSchema.safeParse({
+      token: preflightResult.value,
+      issuer: supplied.issuer,
     });
-    if (!authenticatedResult.success) {
-      return issuerError(
-        "INVALID_INPUT",
-        "The reparsed DNS-verified token could not be represented safely.",
-      );
-    }
-    return ok(authenticatedResult.data);
+    return result.success
+      ? ok(result.data)
+      : issuerError(
+          "INVALID_INPUT",
+          "The DNS-verified token could not be represented safely.",
+        );
   } catch (cause) {
     return issuerError(
       "INVALID_INPUT",
-      "The reparsed DNS-verified token could not be represented safely.",
+      "The DNS-verified token could not be represented safely.",
       cause,
     );
   }
