@@ -401,6 +401,10 @@ npm run test:coverage
 
 The HTML coverage report is written to `coverage/index.html`.
 
+Pull requests and pushes to `main` run coverage on Node.js 24. Both CI and
+`npm run test:coverage` require at least 95% overall coverage for each of
+lines, statements, branches and functions.
+
 Run mutation testing across the library source:
 
 ```sh
@@ -415,8 +419,11 @@ reports. Save a copy before running a focused check on one source file.
 npm run test:mutation -- --mutate 'src/request-control.ts'
 ```
 
-Mutation testing takes substantially longer than the unit tests and is not
-part of the normal checks. See [Reviewing mutation results](docs/mutation-testing.md)
+The [Mutation testing workflow](https://github.com/philnash/email-verification-api/actions/workflows/mutation.yml)
+runs on pushes to `main`, on Mondays at 03:17 UTC and on manual dispatch.
+It uploads both reports as the `mutation-reports` artifact and fails if the
+overall mutation score drops below 95%. Local focused runs have no minimum.
+See [Reviewing mutation results](docs/mutation-testing.md)
 for the accepted test gaps and how to compare runs.
 
 Before making a pull request, ensure that all the checks (lint, format, types, tests) pass:
