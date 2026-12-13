@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
-import { compactVerify, errors, importJWK, type JWK } from "jose";
+import { compactVerify, errors, importJWK } from "jose";
 import * as z from "zod";
+import { isAlgorithmCompatibleJwk, toJoseJwk } from "./jwk.js";
 import {
   isSafeNetworkHostname,
   validateResolvedAddresses,
@@ -76,7 +77,7 @@ export async function verifyIssuerSignature(
 
   const { signal } = inputResult.value;
   const control = createRequestControl({
-    ...(signal === undefined ? {} : { signal }),
+    signal,
     timeoutMs: null,
   });
   const controlledRevalidation = await runControlledOperation(
@@ -135,7 +136,6 @@ export async function verifyIssuerSignatureWithControl(
     control,
     fetch,
     url: metadataUrl,
-    issuer: inputToken.issuer,
     kind: "metadata",
     resolveHost,
     resolveHostTimeoutMs,
@@ -167,7 +167,6 @@ export async function verifyIssuerSignatureWithControl(
     control,
     fetch,
     url: metadata.jwks_uri,
-    issuer: inputToken.issuer,
     kind: "JWKS",
     resolveHost,
     resolveHostTimeoutMs,
@@ -211,41 +210,25 @@ export async function verifyIssuerSignatureWithControl(
   const signatureResult = controlledSignature.value;
   if (!signatureResult.ok) return signatureResult;
 
-  try {
-    const verifiedResult = IssuerVerifiedTokenSchema.safeParse({
-      token: inputToken,
-      metadata,
-    });
-    const finalInterruption = checkInterruption(control);
-    if (finalInterruption !== undefined) {
-      return interruptionResult(
-        "issuer",
-        "Issuer verification",
-        finalInterruption,
-      );
-    }
-    if (!verifiedResult.success) {
-      return issuerError(
-        "INVALID_INPUT",
-        "The issuer-verified token could not be represented safely.",
-      );
-    }
-    return ok(verifiedResult.data);
-  } catch (cause) {
-    const finalInterruption = checkInterruption(control);
-    if (finalInterruption !== undefined) {
-      return interruptionResult(
-        "issuer",
-        "Issuer verification",
-        finalInterruption,
-      );
-    }
+  const verifiedResult = IssuerVerifiedTokenSchema.safeParse({
+    token: inputToken,
+    metadata,
+  });
+  const finalInterruption = checkInterruption(control);
+  if (finalInterruption !== undefined) {
+    return interruptionResult(
+      "issuer",
+      "Issuer verification",
+      finalInterruption,
+    );
+  }
+  if (!verifiedResult.success) {
     return issuerError(
       "INVALID_INPUT",
       "The issuer-verified token could not be represented safely.",
-      cause,
     );
   }
+  return ok(verifiedResult.data);
 }
 
 function parseInput(
@@ -273,7 +256,6 @@ async function fetchJsonDocument({
   control,
   fetch,
   url,
-  issuer,
   kind,
   resolveHost,
   resolveHostTimeoutMs,
@@ -282,16 +264,12 @@ async function fetchJsonDocument({
   control: RequestControl;
   fetch: FetchFunction;
   url: string;
-  issuer: string;
   kind: DocumentKind;
   resolveHost: ResolveHost;
   resolveHostTimeoutMs: number | null;
   timeoutMs: number | null;
 }): Promise<Result<unknown>> {
-  const target = safeHttpsUrl(
-    valueWithoutAsciiControls(url),
-    kind === "metadata" ? issuer : undefined,
-  );
+  const target = safeHttpsUrl(valueWithoutAsciiControls(url));
   if (target === undefined) {
     return documentError(
       kind,
@@ -342,10 +320,8 @@ async function fetchJsonDocument({
       }
       if (
         response.url !== "" &&
-        safeHttpsUrl(
-          valueWithoutAsciiControls(response.url),
-          kind === "metadata" ? issuer : undefined,
-        )?.href !== target.href
+        safeHttpsUrl(valueWithoutAsciiControls(response.url))?.href !==
+          target.href
       ) {
         return documentError(
           kind,
@@ -434,10 +410,7 @@ function parseJwks(value: unknown): Result<JsonWebKeySet> {
   }
 }
 
-function safeHttpsUrl(
-  value: string | undefined,
-  issuer?: string,
-): URL | undefined {
+function safeHttpsUrl(value: string | undefined): URL | undefined {
   if (value === undefined) return undefined;
   try {
     const url = new URL(value);
@@ -449,19 +422,7 @@ function safeHttpsUrl(
     ) {
       return undefined;
     }
-
-    const hostname = url.hostname.endsWith(".")
-      ? url.hostname.slice(0, -1)
-      : url.hostname;
-    const normalizedHostname = hostname.toLowerCase();
-    if (!isSafeNetworkHostname(normalizedHostname)) return undefined;
-    if (
-      issuer !== undefined &&
-      normalizedHostname !== issuer &&
-      !normalizedHostname.endsWith(`.${issuer}`)
-    ) {
-      return undefined;
-    }
+    if (!isSafeNetworkHostname(url.hostname)) return undefined;
     return url;
   } catch {
     return undefined;
@@ -478,7 +439,7 @@ async function resolveNetworkTarget(
   resolveHost: ResolveHost,
   hostname: string,
   kind: DocumentKind,
-): Promise<Result<true>> {
+): Promise<Result<void>> {
   const controlled = await runControlledOperation(control, timeoutMs, () =>
     resolveHost(hostname),
   );
@@ -512,7 +473,7 @@ async function resolveNetworkTarget(
       `${kind} target did not resolve exclusively to globally reachable addresses.`,
     );
   }
-  return ok(true);
+  return ok(undefined);
 }
 
 async function revalidateDnsVerifiedToken(
@@ -541,24 +502,10 @@ async function revalidateDnsVerifiedToken(
     );
   }
 
-  try {
-    const result = DnsVerifiedTokenSchema.safeParse({
-      token: preflightResult.value,
-      issuer: supplied.issuer,
-    });
-    return result.success
-      ? ok(result.data)
-      : issuerError(
-          "INVALID_INPUT",
-          "The DNS-verified token could not be represented safely.",
-        );
-  } catch (cause) {
-    return issuerError(
-      "INVALID_INPUT",
-      "The DNS-verified token could not be represented safely.",
-      cause,
-    );
-  }
+  return ok({
+    token: preflightResult.value,
+    issuer: supplied.issuer,
+  });
 }
 
 function safeDeepStrictEqual(
@@ -578,7 +525,7 @@ async function verifyEvtSignature(
   algorithm: string,
   keyId: string | undefined,
   jwks: JsonWebKeySet,
-): Promise<Result<true>> {
+): Promise<Result<void>> {
   const matchingKeys = jwks.keys.filter((jwk) =>
     matchesEvtHeader(jwk, algorithm, keyId),
   );
@@ -611,7 +558,7 @@ async function verifyEvtSignature(
   for (const key of importedKeys) {
     try {
       await compactVerify(compactEvt, key, { algorithms: [algorithm] });
-      return ok(true);
+      return ok(undefined);
     } catch (cause) {
       if (cause instanceof errors.JWSSignatureVerificationFailed) continue;
       return issuerError(
@@ -640,49 +587,6 @@ function matchesEvtHeader(
     (jwk.use === undefined || jwk.use === "sig") &&
     (jwk.key_ops === undefined || jwk.key_ops.includes("verify"))
   );
-}
-
-function isAlgorithmCompatibleJwk(jwk: PublicJwk, algorithm: string): boolean {
-  switch (algorithm) {
-    case "RS256":
-    case "RS384":
-    case "RS512":
-    case "PS256":
-    case "PS384":
-    case "PS512":
-      return jwk.kty === "RSA";
-    case "ES256":
-      return jwk.kty === "EC" && jwk.crv === "P-256";
-    case "ES384":
-      return jwk.kty === "EC" && jwk.crv === "P-384";
-    case "ES512":
-      return jwk.kty === "EC" && jwk.crv === "P-521";
-    case "EdDSA":
-    case "Ed25519":
-      return jwk.kty === "OKP" && jwk.crv === "Ed25519";
-    default:
-      return false;
-  }
-}
-
-function toJoseJwk(jwk: PublicJwk): JWK {
-  const common: JWK = {
-    kty: jwk.kty,
-    ...(jwk.alg === undefined ? {} : { alg: jwk.alg }),
-    ...(jwk.kid === undefined ? {} : { kid: jwk.kid }),
-    ...(jwk.use === undefined ? {} : { use: jwk.use }),
-    ...(jwk.key_ops === undefined ? {} : { key_ops: jwk.key_ops }),
-    ...(jwk.ext === undefined ? {} : { ext: jwk.ext }),
-  };
-
-  switch (jwk.kty) {
-    case "RSA":
-      return { ...common, e: jwk.e, n: jwk.n };
-    case "EC":
-      return { ...common, crv: jwk.crv, x: jwk.x, y: jwk.y };
-    case "OKP":
-      return { ...common, crv: jwk.crv, x: jwk.x };
-  }
 }
 
 function fetchError(

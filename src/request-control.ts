@@ -24,7 +24,7 @@ export function createRequestControl({
   timeoutMs,
   startedAt = performance.now(),
 }: {
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
   timeoutMs: number | null;
   startedAt?: number;
 }): RequestControl {
@@ -38,10 +38,7 @@ export function checkInterruption(
   control: RequestControl,
 ): RequestInterruption | undefined {
   if (control.signal?.aborted) return "aborted";
-  if (
-    control.deadlineAt !== undefined &&
-    performance.now() >= control.deadlineAt
-  ) {
+  if (performance.now() >= (control.deadlineAt ?? Number.POSITIVE_INFINITY)) {
     return "timeout";
   }
   return undefined;
@@ -61,10 +58,7 @@ export async function runControlledOperation<T>(
   const interrupted = new Promise<typeof INTERRUPTED>((resolve) => {
     resolveInterruption = resolve;
   });
-  const getInterruption = (): RequestInterruption | undefined =>
-    interruption.value;
   const interrupt = (next: RequestInterruption) => {
-    if (interruption.value !== undefined) return;
     interruption.value = next;
     resolveInterruption(INTERRUPTED);
     operationController.abort();
@@ -72,11 +66,13 @@ export async function runControlledOperation<T>(
   const onCallerAbort = () => {
     interrupt("aborted");
   };
-  control.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  control.signal?.addEventListener("abort", onCallerAbort);
   if (control.signal?.aborted) onCallerAbort();
-  const registrationInterruption = getInterruption();
+  const registrationInterruption = interruption.value;
   if (registrationInterruption !== undefined) {
-    control.signal?.removeEventListener("abort", onCallerAbort);
+    if (control.signal !== undefined) {
+      control.signal.removeEventListener("abort", onCallerAbort);
+    }
     return { ok: false, interruption: registrationInterruption };
   }
 
@@ -88,25 +84,16 @@ export async function runControlledOperation<T>(
       : operationDeadlineAt === undefined
         ? control.deadlineAt
         : Math.min(control.deadlineAt, operationDeadlineAt);
-  if (
-    effectiveDeadlineAt !== undefined &&
-    effectiveDeadlineAt <= performance.now()
-  ) {
-    control.signal?.removeEventListener("abort", onCallerAbort);
-    return {
-      ok: false,
-      interruption: control.signal?.aborted ? "aborted" : "timeout",
-    };
-  }
   const checkEffectiveInterruption = (): RequestInterruption | undefined => {
     if (control.signal?.aborted) return "aborted";
+    const currentInterruption = interruption.value;
+    if (currentInterruption !== undefined) return currentInterruption;
     if (
-      effectiveDeadlineAt !== undefined &&
-      performance.now() >= effectiveDeadlineAt
+      performance.now() >= (effectiveDeadlineAt ?? Number.POSITIVE_INFINITY)
     ) {
       return "timeout";
     }
-    return getInterruption();
+    return currentInterruption;
   };
 
   let timer: NodeJS.Timeout | undefined;
@@ -114,7 +101,8 @@ export async function runControlledOperation<T>(
     if (effectiveDeadlineAt === undefined) return;
     const remaining = effectiveDeadlineAt - performance.now();
     if (remaining <= 0) {
-      interrupt("timeout");
+      resolveInterruption(INTERRUPTED);
+      operationController.abort();
       return;
     }
     timer = setTimeout(
@@ -129,25 +117,12 @@ export async function runControlledOperation<T>(
       Promise.resolve().then<T | typeof INTERRUPTED>(() => {
         const deferredInterruption = checkEffectiveInterruption();
         if (deferredInterruption !== undefined) {
-          interrupt(deferredInterruption);
           return INTERRUPTED;
         }
         return operation(operationController.signal);
       }),
       interrupted,
     ]);
-    if (raced === INTERRUPTED) {
-      const currentInterruption = getInterruption();
-      return {
-        ok: false,
-        interruption: control.signal?.aborted
-          ? "aborted"
-          : (currentInterruption ?? "timeout"),
-      };
-    }
-    if (control.signal?.aborted) {
-      return { ok: false, interruption: "aborted" };
-    }
     const currentInterruption = checkEffectiveInterruption();
     if (currentInterruption !== undefined) {
       return {
@@ -157,9 +132,6 @@ export async function runControlledOperation<T>(
     }
     return { ok: true, value: raced as T };
   } catch (cause) {
-    if (control.signal?.aborted) {
-      return { ok: false, interruption: "aborted" };
-    }
     const currentInterruption = checkEffectiveInterruption();
     if (currentInterruption !== undefined) {
       return { ok: false, interruption: currentInterruption };

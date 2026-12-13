@@ -383,11 +383,41 @@ Install the dependencies:
 npm install
 ```
 
-Ensure that the tests pass:
+Run the unit tests:
 
 ```sh
 npm test
 ```
+
+Coverage and mutation testing require Node.js 22.18 or newer within the Node 22
+line, or Node.js 24.11 or newer. The library and regular test suite continue to
+support Node.js 20.
+
+Generate a code coverage report:
+
+```sh
+npm run test:coverage
+```
+
+The HTML coverage report is written to `coverage/index.html`.
+
+Run mutation testing across the library source:
+
+```sh
+npm run test:mutation
+```
+
+The HTML mutation report is written to `mutation/index.html`, and the JSON
+mutation inventory is written to `mutation/mutation.json`. Each run overwrites these
+reports. Save a copy before running a focused check on one source file.
+
+```sh
+npm run test:mutation -- --mutate 'src/request-control.ts'
+```
+
+Mutation testing takes substantially longer than the unit tests and is not
+part of the normal checks. See [Reviewing mutation results](docs/mutation-testing.md)
+for the accepted test gaps and how to compare runs.
 
 Before making a pull request, ensure that all the checks (lint, format, types, tests) pass:
 

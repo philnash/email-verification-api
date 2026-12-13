@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { err, errorCause, isErr, isOk, ok } from "../src/result.js";
+import {
+  err,
+  errorCause,
+  isErr,
+  isOk,
+  ok,
+  VerificationErrorCodeSchema,
+  VerificationErrorSchema,
+  VerificationStageSchema,
+} from "../src/result.js";
 import type { VerificationError } from "../src/result.js";
 
 void describe("Result", () => {
@@ -23,10 +32,100 @@ void describe("Result", () => {
     assert.deepEqual(result, { ok: false, error });
   });
 
+  void it("accepts every supported verification stage and error code", () => {
+    const stages = [
+      "input",
+      "parse",
+      "expected-values",
+      "dns",
+      "issuer",
+      "key-binding",
+    ];
+    const codes = [
+      "INVALID_INPUT",
+      "TOKEN_MALFORMED",
+      "DISCLOSURE_INVALID",
+      "EMAIL_MISMATCH",
+      "EMAIL_NOT_VERIFIED",
+      "NONCE_MISMATCH",
+      "AUDIENCE_MISMATCH",
+      "TOKEN_EXPIRED",
+      "TOKEN_NOT_YET_VALID",
+      "REQUEST_ABORTED",
+      "REQUEST_TIMEOUT",
+      "DNS_LOOKUP_FAILED",
+      "DNS_DELEGATION_MISSING",
+      "DNS_DELEGATION_AMBIGUOUS",
+      "ISSUER_MISMATCH",
+      "METADATA_FETCH_FAILED",
+      "METADATA_INVALID",
+      "JWKS_FETCH_FAILED",
+      "JWKS_INVALID",
+      "ALGORITHM_UNSUPPORTED",
+      "EVT_SIGNATURE_INVALID",
+      "KB_SIGNATURE_INVALID",
+      "SD_HASH_MISMATCH",
+    ];
+
+    assert.deepEqual(VerificationStageSchema.options, stages);
+    assert.deepEqual(VerificationErrorCodeSchema.options, codes);
+    for (const stage of stages) {
+      assert.equal(
+        VerificationErrorSchema.safeParse({
+          stage,
+          code: codes[0],
+          message: "error",
+        }).success,
+        true,
+      );
+    }
+    for (const code of codes) {
+      assert.equal(
+        VerificationErrorSchema.safeParse({
+          stage: stages[0],
+          code,
+          message: "error",
+        }).success,
+        true,
+      );
+    }
+  });
+
+  void it("rejects empty error messages and causes", () => {
+    assert.equal(
+      VerificationErrorSchema.safeParse({
+        stage: "parse",
+        code: "TOKEN_MALFORMED",
+        message: "",
+      }).success,
+      false,
+    );
+    assert.equal(
+      VerificationErrorSchema.safeParse({
+        stage: "parse",
+        code: "TOKEN_MALFORMED",
+        message: "error",
+        cause: "",
+      }).success,
+      false,
+    );
+  });
+
   void it("normalizes Error, string, and arbitrary causes", () => {
     assert.equal(errorCause(new Error("network down")), "network down");
     assert.equal(errorCause("timeout"), "timeout");
     assert.equal(errorCause({ code: "ENOTFOUND" }), '{"code":"ENOTFOUND"}');
+  });
+
+  void it("normalizes non-string Error messages, undefined, and circular causes", () => {
+    const nonStringMessage = new Error("network down");
+    Object.defineProperty(nonStringMessage, "message", { value: 42 });
+    const circular: { self?: unknown } = {};
+    circular.self = circular;
+
+    assert.equal(errorCause(nonStringMessage), "Unknown error");
+    assert.equal(errorCause(undefined), "undefined");
+    assert.equal(errorCause(circular), "[object Object]");
   });
 
   void it("contains hostile Error inspection and returns a stable fallback", () => {

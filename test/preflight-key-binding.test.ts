@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import { generateKeyPair } from "jose";
 import { parseToken } from "../src/parse-token.js";
@@ -9,7 +10,10 @@ import type {
   PublicJwk,
 } from "../src/schemas.js";
 import { validateExpectedValues } from "../src/validate-expected-values.js";
-import { createTokenFixture } from "./helpers/token-fixture.js";
+import {
+  createTokenFixture,
+  type SigningAlgorithm,
+} from "./helpers/token-fixture.js";
 
 const nowEpochSeconds = 1_800_000_000;
 type TokenFixture = Awaited<ReturnType<typeof createTokenFixture>>;
@@ -31,13 +35,17 @@ async function createExpectedValuesToken(
   return validated.value;
 }
 
-function assertPreflightError(
+function assertVerificationError(
   result: Result<unknown>,
   code: VerificationErrorCode,
+  messageFragment?: string,
 ): void {
   assert.equal(result.ok, false);
   assert.equal(result.error.stage, "key-binding");
   assert.equal(result.error.code, code);
+  if (messageFragment !== undefined) {
+    assert.ok(result.error.message.includes(messageFragment));
+  }
 }
 
 function replaceCompactPart(
@@ -66,6 +74,37 @@ function mutateSignature(signature: string): string {
 }
 
 void describe("preflightKeyBinding", () => {
+  const algorithms: readonly SigningAlgorithm[] = [
+    "RS256",
+    "RS384",
+    "RS512",
+    "PS256",
+    "PS384",
+    "PS512",
+    "ES256",
+    "ES384",
+    "ES512",
+    "EdDSA",
+    "Ed25519",
+  ];
+
+  for (const algorithm of algorithms) {
+    void it(`verifies a real ${algorithm} key-binding signature`, async () => {
+      const fixture = await createTokenFixture({
+        evtAlgorithm: algorithm,
+        holderAlgorithm: algorithm,
+      });
+      assert.equal(fixture.issuerPublicJwk.alg, algorithm);
+      const expected = await createExpectedValuesToken(fixture.token, fixture);
+      assert.equal(expected.token.evt.header.alg, algorithm);
+      assert.equal(expected.token.kb.header.alg, algorithm);
+
+      const result = await preflightKeyBinding({ token: expected });
+
+      assert.equal(result.ok, true);
+    });
+  }
+
   for (const discloseEmail of [false, true]) {
     void it(`preflights a ${discloseEmail ? "selectively disclosed" : "direct"} email token`, async () => {
       const fixture = await createTokenFixture({ discloseEmail });
@@ -91,17 +130,85 @@ void describe("preflightKeyBinding", () => {
 
     const result = await preflightKeyBinding({ token: expected });
 
-    assertPreflightError(result, "KB_SIGNATURE_INVALID");
+    assertVerificationError(
+      result,
+      "KB_SIGNATURE_INVALID",
+      "KB-JWT signature is invalid",
+    );
   });
 
-  void it("rejects staged claims that do not match the exact compact token", async () => {
+  void it("rejects an exact presentation that cannot be reparsed", async () => {
+    const fixture = await createTokenFixture();
+    const expected = await createExpectedValuesToken(fixture.token, fixture);
+    expected.token.token = "not-a-token";
+
+    const result = await preflightKeyBinding({ token: expected });
+
+    assertVerificationError(
+      result,
+      "INVALID_INPUT",
+      "could not be parsed safely",
+    );
+  });
+
+  void it("rejects reconstructed expected values that differ from the presentation", async () => {
+    const fixture = await createTokenFixture();
+    const expected = await createExpectedValuesToken(fixture.token, fixture);
+    expected.email = "other@example.com";
+
+    const result = await preflightKeyBinding({ token: expected });
+
+    assertVerificationError(
+      result,
+      "INVALID_INPUT",
+      "does not preserve expected-value validation",
+    );
+  });
+
+  void it("rejects staged claims that differ from the exact presentation", async () => {
     const fixture = await createTokenFixture();
     const expected = await createExpectedValuesToken(fixture.token, fixture);
     expected.token.evt.claims.cnf.jwk.x = "AA";
 
     const result = await preflightKeyBinding({ token: expected });
 
-    assertPreflightError(result, "INVALID_INPUT");
+    assertVerificationError(
+      result,
+      "INVALID_INPUT",
+      "does not match its exact presentation",
+    );
+  });
+
+  void it("contains hostile nested claims during expected-value comparison", async () => {
+    const fixture = await createTokenFixture();
+    const rebuilt = await fixture.rebuildToken({
+      evtPayload: {
+        ...fixture.evtPayload,
+        example_extension: { value: "signed" },
+      },
+    });
+    const expected = await createExpectedValuesToken(rebuilt.token, fixture);
+    const hostileExtension = new Proxy(
+      { value: "signed" },
+      {
+        getOwnPropertyDescriptor() {
+          throw new Error("hostile extension");
+        },
+      },
+    );
+    Object.assign(expected.token.evt.claims, {
+      example_extension: hostileExtension,
+    });
+
+    const result = await preflightKeyBinding({ token: expected });
+
+    assertVerificationError(
+      result,
+      "INVALID_INPUT",
+      "could not be compared safely",
+    );
+    assert.equal(result.ok, false);
+    assert.equal(result.error.cause, "hostile extension");
   });
 
   void it("rejects a private holder JWK at the public boundary", async () => {
@@ -111,7 +218,11 @@ void describe("preflightKeyBinding", () => {
 
     const result = await preflightKeyBinding({ token: expected });
 
-    assertPreflightError(result, "INVALID_INPUT");
+    assertVerificationError(
+      result,
+      "INVALID_INPUT",
+      "expected-values-validated token",
+    );
   });
 
   void it("rejects a mutated KB payload with its original signature", async () => {
@@ -133,7 +244,13 @@ void describe("preflightKeyBinding", () => {
 
     const result = await preflightKeyBinding({ token: expected });
 
-    assertPreflightError(result, "KB_SIGNATURE_INVALID");
+    assertVerificationError(
+      result,
+      "KB_SIGNATURE_INVALID",
+      "KB-JWT signature is invalid",
+    );
+    assert.equal(result.ok, false);
+    assert.notEqual(result.error.cause, undefined);
   });
 
   void it("rejects malformed cryptographic holder key material", async () => {
@@ -152,7 +269,13 @@ void describe("preflightKeyBinding", () => {
 
     const result = await preflightKeyBinding({ token: expected });
 
-    assertPreflightError(result, "KB_SIGNATURE_INVALID");
+    assertVerificationError(
+      result,
+      "KB_SIGNATURE_INVALID",
+      "invalid cryptographic key material",
+    );
+    assert.equal(result.ok, false);
+    assert.notEqual(result.error.cause, undefined);
   });
 
   void it("rejects an unsupported holder key type for the KB algorithm", async () => {
@@ -171,7 +294,48 @@ void describe("preflightKeyBinding", () => {
 
     const result = await preflightKeyBinding({ token: expected });
 
-    assertPreflightError(result, "KB_SIGNATURE_INVALID");
+    assertVerificationError(result, "KB_SIGNATURE_INVALID");
+  });
+
+  void it("accepts missing and matching optional holder verification policy", async () => {
+    for (const policy of [
+      {},
+      { alg: "EdDSA", use: "sig", key_ops: ["verify"] },
+    ] satisfies readonly Record<string, unknown>[]) {
+      const fixture = await createTokenFixture();
+      const rebuilt = await fixture.rebuildToken({
+        evtPayload: {
+          ...fixture.evtPayload,
+          cnf: { jwk: { ...fixture.holderPublicJwk, ...policy } },
+        },
+      });
+      const expected = await createExpectedValuesToken(rebuilt.token, fixture);
+
+      const result = await preflightKeyBinding({ token: expected });
+
+      assert.equal(result.ok, true);
+    }
+  });
+
+  void it("rejects mismatched optional holder verification policy", async () => {
+    for (const policy of [
+      { alg: "ES256" },
+      { use: "enc" },
+      { key_ops: ["sign"] },
+    ] satisfies readonly Record<string, unknown>[]) {
+      const fixture = await createTokenFixture();
+      const rebuilt = await fixture.rebuildToken({
+        evtPayload: {
+          ...fixture.evtPayload,
+          cnf: { jwk: { ...fixture.holderPublicJwk, ...policy } },
+        },
+      });
+      const expected = await createExpectedValuesToken(rebuilt.token, fixture);
+
+      const result = await preflightKeyBinding({ token: expected });
+
+      assertVerificationError(result, "KB_SIGNATURE_INVALID", "not compatible");
+    }
   });
 
   void it("rejects an unsecured KB algorithm at the public boundary", async () => {
@@ -181,7 +345,11 @@ void describe("preflightKeyBinding", () => {
 
     const result = await preflightKeyBinding({ token: expected });
 
-    assertPreflightError(result, "INVALID_INPUT");
+    assertVerificationError(
+      result,
+      "INVALID_INPUT",
+      "expected-values-validated token",
+    );
   });
 
   for (const algorithm of ["ES256", "ExampleUnsupported"] as const) {
@@ -199,7 +367,7 @@ void describe("preflightKeyBinding", () => {
 
       const result = await preflightKeyBinding({ token: expected });
 
-      assertPreflightError(result, "KB_SIGNATURE_INVALID");
+      assertVerificationError(result, "KB_SIGNATURE_INVALID", "not compatible");
     });
   }
 
@@ -212,7 +380,55 @@ void describe("preflightKeyBinding", () => {
 
     const result = await preflightKeyBinding({ token: expected });
 
-    assertPreflightError(result, "SD_HASH_MISMATCH");
+    assertVerificationError(result, "SD_HASH_MISMATCH", "does not match");
+  });
+
+  void it("rejects a correctly signed sd_hash with the wrong byte length", async () => {
+    const fixture = await createTokenFixture();
+    const expectedHash = createHash("sha256")
+      .update(fixture.presentation)
+      .digest("base64url");
+    const wrongHash = "A".repeat(expectedHash.length - 1);
+    const rebuilt = await fixture.rebuildToken({
+      kbPayload: {
+        aud: fixture.audience,
+        nonce: fixture.nonce,
+        iat: fixture.kbIssuedAt,
+        sd_hash: wrongHash,
+      },
+    });
+    const expected = await createExpectedValuesToken(rebuilt.token, fixture);
+
+    const result = await preflightKeyBinding({ token: expected });
+
+    assertVerificationError(result, "SD_HASH_MISMATCH", "does not match");
+    assert.equal(result.ok, false);
+    assert.equal(result.error.cause, undefined);
+  });
+
+  void it("rejects a correctly signed sd_hash with the wrong bytes", async () => {
+    const fixture = await createTokenFixture();
+    const expectedHash = createHash("sha256")
+      .update(fixture.presentation)
+      .digest("base64url");
+    const wrongHash = (expectedHash.startsWith("A") ? "B" : "A").repeat(
+      expectedHash.length,
+    );
+    const rebuilt = await fixture.rebuildToken({
+      kbPayload: {
+        aud: fixture.audience,
+        nonce: fixture.nonce,
+        iat: fixture.kbIssuedAt,
+        sd_hash: wrongHash,
+      },
+    });
+    const expected = await createExpectedValuesToken(rebuilt.token, fixture);
+
+    const result = await preflightKeyBinding({ token: expected });
+
+    assertVerificationError(result, "SD_HASH_MISMATCH", "does not match");
+    assert.equal(result.ok, false);
+    assert.equal(result.error.cause, undefined);
   });
 
   void it("includes the trailing tilde in the presentation hash", async () => {
@@ -224,7 +440,7 @@ void describe("preflightKeyBinding", () => {
 
     const result = await preflightKeyBinding({ token: expected });
 
-    assertPreflightError(result, "SD_HASH_MISMATCH");
+    assertVerificationError(result, "SD_HASH_MISMATCH", "does not match");
   });
 
   void it("includes every presented disclosure in the presentation hash", async () => {
@@ -236,7 +452,7 @@ void describe("preflightKeyBinding", () => {
 
     const result = await preflightKeyBinding({ token: expected });
 
-    assertPreflightError(result, "SD_HASH_MISMATCH");
+    assertVerificationError(result, "SD_HASH_MISMATCH", "does not match");
   });
 
   void it("rejects an invalid signature even when sd_hash is valid", async () => {
@@ -255,7 +471,11 @@ void describe("preflightKeyBinding", () => {
 
     const result = await preflightKeyBinding({ token: expected });
 
-    assertPreflightError(result, "KB_SIGNATURE_INVALID");
+    assertVerificationError(
+      result,
+      "KB_SIGNATURE_INVALID",
+      "KB-JWT signature is invalid",
+    );
   });
 
   for (const issuer of [
@@ -283,7 +503,7 @@ void describe("preflightKeyBinding", () => {
 
       const result = await preflightKeyBinding({ token: expected });
 
-      assertPreflightError(result, "INVALID_INPUT");
+      assertVerificationError(result, "INVALID_INPUT", "claimed EVT issuer");
     });
   }
 
@@ -306,7 +526,28 @@ void describe("preflightKeyBinding", () => {
       hostile,
     ]) {
       const result = await preflightKeyBinding(input);
-      assertPreflightError(result, "INVALID_INPUT");
+      assertVerificationError(result, "INVALID_INPUT");
     }
+  });
+
+  void it("reports a hostile public input getter", async () => {
+    const hostile = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error("hostile getter");
+        },
+      },
+    );
+
+    const result = await preflightKeyBinding(hostile);
+
+    assertVerificationError(
+      result,
+      "INVALID_INPUT",
+      "input could not be read safely",
+    );
+    assert.equal(result.ok, false);
+    assert.notEqual(result.error.cause, undefined);
   });
 });

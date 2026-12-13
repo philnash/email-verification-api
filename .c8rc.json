@@ -1,0 +1,8 @@
+{
+  "all": true,
+  "src": [".test-dist/src"],
+  "include": ["**/*.js"],
+  "exclude": [".test-dist/test/**"],
+  "reporter": ["text", "html", "json-summary"],
+  "reports-dir": "coverage"
+}

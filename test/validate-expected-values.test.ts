@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseToken } from "../src/parse-token.js";
-import type { Result, VerificationErrorCode } from "../src/result.js";
 import type { ParsedToken } from "../src/schemas.js";
 import { validateExpectedValues } from "../src/validate-expected-values.js";
+import { assertVerificationError } from "./helpers/assert-result.js";
 import {
   createTokenFixture,
   type TokenFixtureOptions,
@@ -35,10 +35,21 @@ function expectedInput(fixture: Awaited<ReturnType<typeof createParsedToken>>) {
   };
 }
 
-function assertErrorCode(result: Result<unknown>, code: VerificationErrorCode) {
-  assert.equal(result.ok, false);
-  assert.equal(result.error.code, code);
-  assert.equal(result.error.stage, "expected-values");
+function assertExpectedValuesError(
+  result: Parameters<typeof assertVerificationError>[0],
+  code: Parameters<typeof assertVerificationError>[1]["code"],
+  cause?: "present" | "absent",
+  context?: string,
+): void {
+  assertVerificationError(
+    result,
+    {
+      stage: "expected-values",
+      code,
+      ...(cause === undefined ? {} : { cause }),
+    },
+    context,
+  );
 }
 
 function withIssuedAt(
@@ -110,7 +121,11 @@ void describe("validateExpectedValues", () => {
 
     for (const input of invalidInputs) {
       assert.doesNotThrow(() => {
-        assertErrorCode(validateExpectedValues(input), "INVALID_INPUT");
+        assertExpectedValuesError(
+          validateExpectedValues(input),
+          "INVALID_INPUT",
+          "present",
+        );
       });
     }
   });
@@ -125,31 +140,92 @@ void describe("validateExpectedValues", () => {
     });
 
     assert.doesNotThrow(() => {
-      assertErrorCode(validateExpectedValues(input), "INVALID_INPUT");
+      assertExpectedValuesError(
+        validateExpectedValues(input),
+        "INVALID_INPUT",
+        "present",
+      );
     });
   });
 
-  void it("rejects invalid clock results and clock failures without throwing", async () => {
+  void it("rejects invalid clock results without throwing", async () => {
     const fixture = await createParsedToken();
-    const invalidClocks: (() => unknown)[] = [
+    const invalidClockReturns: (() => unknown)[] = [
       () => "not-a-number",
       () => Number.NaN,
       () => Number.POSITIVE_INFINITY,
       () => -1,
-      () => {
-        throw new Error("clock unavailable");
-      },
     ];
 
-    for (const invalidNow of invalidClocks) {
+    for (const invalidNow of invalidClockReturns) {
       assert.doesNotThrow(() => {
         const result = validateExpectedValues({
           ...expectedInput(fixture),
           now: invalidNow,
         });
-        assertErrorCode(result, "INVALID_INPUT");
+        assertExpectedValuesError(result, "INVALID_INPUT", "present");
+        assert.equal(result.ok, false);
+        assert.match(result.error.message, /clock/i);
       });
     }
+  });
+
+  void it("rejects a throwing clock without throwing", async () => {
+    const fixture = await createParsedToken();
+
+    assert.doesNotThrow(() => {
+      const result = validateExpectedValues({
+        ...expectedInput(fixture),
+        now: () => {
+          throw new Error("clock unavailable");
+        },
+      });
+      assertExpectedValuesError(result, "INVALID_INPUT", "present");
+      assert.equal(result.ok, false);
+      assert.equal(result.error.cause, "clock unavailable");
+      assert.match(result.error.message, /clock/i);
+    });
+  });
+
+  void it("reports a throwing clock before later validation failures", async () => {
+    const fixture = await createParsedToken();
+    const result = validateExpectedValues({
+      ...expectedInput(fixture),
+      email: "different@example.com",
+      now: () => {
+        throw new Error("clock unavailable");
+      },
+    });
+
+    assertExpectedValuesError(result, "INVALID_INPUT", "present");
+    assert.equal(result.ok, false);
+    assert.equal(result.error.cause, "clock unavailable");
+    assert.match(result.error.message, /clock/i);
+  });
+
+  void it("preserves an absent cause when the clock throws undefined", async () => {
+    const fixture = await createParsedToken();
+    const result = validateExpectedValues({
+      ...expectedInput(fixture),
+      now: () => {
+        // This intentionally exercises the callback's optional-cause branch.
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-return
+        return Reflect.get(
+          new Proxy(
+            {},
+            {
+              get() {
+                // eslint-disable-next-line @typescript-eslint/only-throw-error
+                throw undefined;
+              },
+            },
+          ),
+          "time",
+        );
+      },
+    });
+
+    assertExpectedValuesError(result, "INVALID_INPUT", "absent");
   });
 
   void it("rejects an email mismatch", async () => {
@@ -159,14 +235,14 @@ void describe("validateExpectedValues", () => {
       email: "other@example.com",
     });
 
-    assertErrorCode(result, "EMAIL_MISMATCH");
+    assertExpectedValuesError(result, "EMAIL_MISMATCH", "absent");
   });
 
   void it("rejects a schema-valid unverified email claim", async () => {
     const fixture = await createParsedToken({ emailVerified: false });
     const result = validateExpectedValues(expectedInput(fixture));
 
-    assertErrorCode(result, "EMAIL_NOT_VERIFIED");
+    assertExpectedValuesError(result, "EMAIL_NOT_VERIFIED", "absent");
   });
 
   void it("compares the nonce exactly", async () => {
@@ -176,7 +252,7 @@ void describe("validateExpectedValues", () => {
       nonce: "EXAMPLE-NONCE",
     });
 
-    assertErrorCode(result, "NONCE_MISMATCH");
+    assertExpectedValuesError(result, "NONCE_MISMATCH", "absent");
   });
 
   void it("canonicalizes audience host casing and default ports", async () => {
@@ -192,6 +268,46 @@ void describe("validateExpectedValues", () => {
     assert.equal(result.value.audience, "https://rp.example.com");
   });
 
+  void it("accepts matching HTTP(S) origins and rejects matching unsupported schemes", async () => {
+    const cases = [
+      {
+        name: "HTTPS origin",
+        audience: "https://rp.example.com",
+        accepted: true,
+      },
+      {
+        name: "HTTP origin",
+        audience: "http://rp.example.com",
+        accepted: true,
+      },
+      {
+        name: "FTP origin",
+        audience: "ftp://rp.example.com",
+        accepted: false,
+      },
+    ] as const;
+
+    for (const testCase of cases) {
+      const fixture = await createParsedToken({ audience: testCase.audience });
+      const result = validateExpectedValues({
+        ...expectedInput(fixture),
+        audience: testCase.audience,
+      });
+
+      if (testCase.accepted) {
+        assert.equal(result.ok, true, testCase.name);
+        assert.equal(result.value.audience, testCase.audience, testCase.name);
+      } else {
+        assertExpectedValuesError(
+          result,
+          "AUDIENCE_MISMATCH",
+          "absent",
+          testCase.name,
+        );
+      }
+    }
+  });
+
   void it("rejects audience origin mismatches", async () => {
     const fixture = await createParsedToken();
     const mismatches = [
@@ -202,9 +318,10 @@ void describe("validateExpectedValues", () => {
     ];
 
     for (const audience of mismatches) {
-      assertErrorCode(
+      assertExpectedValuesError(
         validateExpectedValues({ ...expectedInput(fixture), audience }),
         "AUDIENCE_MISMATCH",
+        "absent",
       );
     }
   });
@@ -220,9 +337,10 @@ void describe("validateExpectedValues", () => {
     ];
 
     for (const audience of invalidAudiences) {
-      assertErrorCode(
+      assertExpectedValuesError(
         validateExpectedValues({ ...expectedInput(fixture), audience }),
         "AUDIENCE_MISMATCH",
+        "absent",
       );
     }
   });
@@ -238,14 +356,54 @@ void describe("validateExpectedValues", () => {
 
     for (const audience of invalidAudiences) {
       const fixture = await createParsedToken({ audience });
-      assertErrorCode(
+      assertExpectedValuesError(
         validateExpectedValues({
           ...expectedInput(fixture),
           audience: "https://rp.example.com",
         }),
         "AUDIENCE_MISMATCH",
+        "absent",
       );
     }
+  });
+
+  void it("reports origin guidance for disallowed audience forms", async () => {
+    const fixture = await createParsedToken();
+    const expectedAudienceResult = validateExpectedValues({
+      ...expectedInput(fixture),
+      audience: "https://rp.example.com/path",
+    });
+    assertExpectedValuesError(
+      expectedAudienceResult,
+      "AUDIENCE_MISMATCH",
+      "absent",
+      "expected audience",
+    );
+    assert.equal(expectedAudienceResult.ok, false);
+    assert.match(expectedAudienceResult.error.message, /origin/i);
+
+    const tokenAudienceFixture = await createParsedToken();
+    const tokenAudienceResult = validateExpectedValues({
+      ...expectedInput(tokenAudienceFixture),
+      token: {
+        ...tokenAudienceFixture.parsed,
+        kb: {
+          ...tokenAudienceFixture.parsed.kb,
+          claims: {
+            ...tokenAudienceFixture.parsed.kb.claims,
+            aud: "https://rp.example.com/path",
+          },
+        },
+      },
+    });
+    assertExpectedValuesError(
+      tokenAudienceResult,
+      "AUDIENCE_MISMATCH",
+      "absent",
+      "token audience",
+    );
+    assert.equal(tokenAudienceResult.ok, false);
+    assert.match(tokenAudienceResult.error.message, /origin/i);
   });
 
   void it("rejects raw ASCII whitespace and controls in the expected audience", async () => {
@@ -257,7 +415,7 @@ void describe("validateExpectedValues", () => {
         audience: `https://rp.example${character}.com`,
       });
 
-      assertErrorCode(result, "AUDIENCE_MISMATCH");
+      assertExpectedValuesError(result, "AUDIENCE_MISMATCH", "absent");
     }
   });
 
@@ -271,8 +429,24 @@ void describe("validateExpectedValues", () => {
         audience: "https://rp.example.com",
       });
 
-      assertErrorCode(result, "AUDIENCE_MISMATCH");
+      assertExpectedValuesError(result, "AUDIENCE_MISMATCH", "absent");
     }
+  });
+
+  void it("rejects a normalized clock outside the safe integer range", async () => {
+    const fixture = await createParsedToken();
+    const issuedAt = Number.MAX_SAFE_INTEGER;
+    const unsafeEpochSeconds = issuedAt + 1;
+    const evtToken = withIssuedAt(fixture.parsed, "evt", issuedAt);
+    const token = withIssuedAt(evtToken, "kb", issuedAt);
+
+    const result = validateExpectedValues({
+      ...expectedInput(fixture),
+      token,
+      now: () => unsafeEpochSeconds * 1_000,
+    });
+
+    assertExpectedValuesError(result, "INVALID_INPUT", "present");
   });
 
   const timestampTargets: readonly ("evt" | "kb")[] = ["evt", "kb"];
@@ -298,7 +472,7 @@ void describe("validateExpectedValues", () => {
         token,
       });
 
-      assertErrorCode(result, "TOKEN_EXPIRED");
+      assertExpectedValuesError(result, "TOKEN_EXPIRED", "absent");
     });
 
     void it(`accepts ${target.toUpperCase()} timestamps at and inside the future boundary`, async () => {
@@ -322,9 +496,30 @@ void describe("validateExpectedValues", () => {
         token,
       });
 
-      assertErrorCode(result, "TOKEN_NOT_YET_VALID");
+      assertExpectedValuesError(result, "TOKEN_NOT_YET_VALID", "absent");
     });
   }
+
+  void it("identifies the token in time-boundary failures", async () => {
+    for (const [target, label] of [
+      ["evt", "EVT"],
+      ["kb", "KB-JWT"],
+    ] as const) {
+      for (const [iat, code] of [
+        [nowEpochSeconds - 361, "TOKEN_EXPIRED"],
+        [nowEpochSeconds + 61, "TOKEN_NOT_YET_VALID"],
+      ] as const) {
+        const fixture = await createParsedToken();
+        const result = validateExpectedValues({
+          ...expectedInput(fixture),
+          token: withIssuedAt(fixture.parsed, target, iat),
+        });
+        assertExpectedValuesError(result, code, "absent");
+        assert.equal(result.ok, false);
+        assert.ok(result.error.message.includes(label));
+      }
+    }
+  });
 
   void it("uses custom maximum age and clock tolerance values", async () => {
     const fixture = await createParsedToken();
@@ -360,7 +555,7 @@ void describe("validateExpectedValues", () => {
       clockToleranceSeconds: 5,
     });
 
-    assertErrorCode(result, "TOKEN_EXPIRED");
+    assertExpectedValuesError(result, "TOKEN_EXPIRED", "absent");
   });
 
   for (const target of timestampTargets) {
@@ -374,7 +569,7 @@ void describe("validateExpectedValues", () => {
         clockToleranceSeconds: 5,
       });
 
-      assertErrorCode(result, "TOKEN_NOT_YET_VALID");
+      assertExpectedValuesError(result, "TOKEN_NOT_YET_VALID", "absent");
     });
   }
 });

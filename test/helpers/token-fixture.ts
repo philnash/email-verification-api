@@ -11,6 +11,22 @@ import { PublicJwkSchema } from "../../src/schemas.js";
 const encoder = new TextEncoder();
 type SigningKey = Awaited<ReturnType<typeof generateKeyPair>>["privateKey"];
 
+export type SigningAlgorithm =
+  | "RS256"
+  | "RS384"
+  | "RS512"
+  | "PS256"
+  | "PS384"
+  | "PS512"
+  | "ES256"
+  | "ES384"
+  | "ES512"
+  | "EdDSA"
+  | "Ed25519";
+
+type KeyPair = Awaited<ReturnType<typeof generateKeyPair>>;
+const rsaKeyPairs = new Map<string, Promise<KeyPair>>();
+
 export interface TokenFixtureOptions {
   email?: string;
   issuer?: string;
@@ -21,6 +37,8 @@ export interface TokenFixtureOptions {
   discloseEmail?: boolean;
   includeEvtKid?: boolean;
   emailVerified?: boolean;
+  evtAlgorithm?: SigningAlgorithm;
+  holderAlgorithm?: SigningAlgorithm;
 }
 
 export interface RebuildTokenOptions {
@@ -40,12 +58,14 @@ export async function createTokenFixture(options: TokenFixtureOptions = {}) {
   const nonce = options.nonce ?? "example-nonce";
   const evtIssuedAt = options.evtIssuedAt ?? 1_800_000_000;
   const kbIssuedAt = options.kbIssuedAt ?? evtIssuedAt;
-  const issuerKeys = await generateKeyPair("Ed25519", { extractable: true });
-  const holderKeys = await generateKeyPair("Ed25519", { extractable: true });
+  const evtAlgorithm = options.evtAlgorithm ?? "EdDSA";
+  const holderAlgorithm = options.holderAlgorithm ?? "EdDSA";
+  const issuerKeys = await getKeyPair(evtAlgorithm, "issuer");
+  const holderKeys = await getKeyPair(holderAlgorithm, "holder");
   const issuerPublicJwk = PublicJwkSchema.parse({
     ...(await exportJWK(issuerKeys.publicKey)),
     kid: "issuer-key",
-    alg: "EdDSA",
+    alg: evtAlgorithm,
   });
   const holderPublicJwk = PublicJwkSchema.parse(
     await exportJWK(holderKeys.publicKey),
@@ -72,7 +92,7 @@ export async function createTokenFixture(options: TokenFixtureOptions = {}) {
   }
 
   const defaultEvtHeader: CompactJWSHeaderParameters = {
-    alg: "EdDSA",
+    alg: evtAlgorithm,
     ...(options.includeEvtKid === false ? {} : { kid: "issuer-key" }),
     typ: "evt+jwt",
   };
@@ -99,7 +119,7 @@ export async function createTokenFixture(options: TokenFixtureOptions = {}) {
         iat: kbIssuedAt,
         sd_hash: sdHash,
       },
-      rebuildOptions.kbHeader ?? { alg: "EdDSA", typ: "kb+jwt" },
+      rebuildOptions.kbHeader ?? { alg: holderAlgorithm, typ: "kb+jwt" },
       rebuildOptions.kbSigningKey ?? holderKeys.privateKey,
     );
 
@@ -126,6 +146,23 @@ export async function createTokenFixture(options: TokenFixtureOptions = {}) {
     evtPayload: payload,
     rebuildToken,
   };
+}
+
+function getKeyPair(
+  algorithm: SigningAlgorithm,
+  role: "issuer" | "holder",
+): Promise<KeyPair> {
+  const joseAlgorithm = algorithm === "EdDSA" ? "Ed25519" : algorithm;
+  const isRsa = algorithm.startsWith("RS") || algorithm.startsWith("PS");
+  if (!isRsa) return generateKeyPair(joseAlgorithm, { extractable: true });
+
+  const cacheKey = `${role}:${algorithm}`;
+  let keyPair = rsaKeyPairs.get(cacheKey);
+  if (keyPair === undefined) {
+    keyPair = generateKeyPair(joseAlgorithm, { extractable: true });
+    rsaKeyPairs.set(cacheKey, keyPair);
+  }
+  return keyPair;
 }
 
 async function signCompact(

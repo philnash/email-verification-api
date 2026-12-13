@@ -32,9 +32,7 @@ export async function verifyEmailToken(
     }
 
     const control = createRequestControl({
-      ...(parsedInput.data.signal === undefined
-        ? {}
-        : { signal: parsedInput.data.signal }),
+      signal: parsedInput.data.signal,
       timeoutMs: parsedInput.data.timeoutMs,
       startedAt,
     });
