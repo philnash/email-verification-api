@@ -1,0 +1,18 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "mutate": ["src/**/*.ts"],
+  "testRunner": "tap",
+  "buildCommand": "npm run test:compile",
+  "coverageAnalysis": "perTest",
+  "concurrency": "50%",
+  "reporters": ["clear-text", "progress", "html", "json"],
+  "htmlReporter": {
+    "fileName": "mutation/index.html"
+  },
+  "jsonReporter": {
+    "fileName": "mutation/mutation.json"
+  },
+  "tap": {
+    "testFiles": [".test-dist/test/*.test.js"]
+  }
+}

@@ -1,9 +1,10 @@
 import { timingSafeEqual } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { base64UrlToUint8Array, uint8ArrayToBase64Url } from "@sd-jwt/core";
-import { compactVerify, importJWK, type JWK } from "jose";
+import { compactVerify, importJWK } from "jose";
 import * as z from "zod";
 import { hashFunction } from "./hash.js";
+import { isAlgorithmCompatibleJwk, toJoseJwk } from "./jwk.js";
 import { isSafeNetworkHostname } from "./network-safety.js";
 import { parseToken } from "./parse-token.js";
 import { err, errorCause, ok, type Result } from "./result.js";
@@ -145,7 +146,7 @@ async function reconstructExpectedValues(
 
 async function verifyHolderSignature(
   token: ParsedToken,
-): Promise<Result<true>> {
+): Promise<Result<void>> {
   const algorithm = token.kb.header.alg;
   const holderJwk = token.evt.claims.cnf.jwk;
   if (!isHolderKeyAllowed(holderJwk, algorithm)) {
@@ -170,7 +171,7 @@ async function verifyHolderSignature(
     await compactVerify(token.kb.compact, holderKey, {
       algorithms: [algorithm],
     });
-    return ok(true);
+    return ok(undefined);
   } catch (cause) {
     return keyBindingError(
       "KB_SIGNATURE_INVALID",
@@ -182,7 +183,7 @@ async function verifyHolderSignature(
 
 async function verifyPresentationHash(
   token: ParsedToken,
-): Promise<Result<true>> {
+): Promise<Result<void>> {
   let expectedHash: string;
   try {
     const digest = await hashFunction(token.presentation, "sha-256");
@@ -207,7 +208,7 @@ async function verifyPresentationHash(
         "The KB-JWT sd_hash does not match the exact SD-JWT presentation.",
       );
     }
-    return ok(true);
+    return ok(undefined);
   } catch (cause) {
     return keyBindingError(
       "SD_HASH_MISMATCH",
@@ -224,49 +225,6 @@ function isHolderKeyAllowed(jwk: PublicJwk, algorithm: string): boolean {
     (jwk.use === undefined || jwk.use === "sig") &&
     (jwk.key_ops === undefined || jwk.key_ops.includes("verify"))
   );
-}
-
-function isAlgorithmCompatibleJwk(jwk: PublicJwk, algorithm: string): boolean {
-  switch (algorithm) {
-    case "RS256":
-    case "RS384":
-    case "RS512":
-    case "PS256":
-    case "PS384":
-    case "PS512":
-      return jwk.kty === "RSA";
-    case "ES256":
-      return jwk.kty === "EC" && jwk.crv === "P-256";
-    case "ES384":
-      return jwk.kty === "EC" && jwk.crv === "P-384";
-    case "ES512":
-      return jwk.kty === "EC" && jwk.crv === "P-521";
-    case "EdDSA":
-    case "Ed25519":
-      return jwk.kty === "OKP" && jwk.crv === "Ed25519";
-    default:
-      return false;
-  }
-}
-
-function toJoseJwk(jwk: PublicJwk): JWK {
-  const common: JWK = {
-    kty: jwk.kty,
-    ...(jwk.alg === undefined ? {} : { alg: jwk.alg }),
-    ...(jwk.kid === undefined ? {} : { kid: jwk.kid }),
-    ...(jwk.use === undefined ? {} : { use: jwk.use }),
-    ...(jwk.key_ops === undefined ? {} : { key_ops: jwk.key_ops }),
-    ...(jwk.ext === undefined ? {} : { ext: jwk.ext }),
-  };
-
-  switch (jwk.kty) {
-    case "RSA":
-      return { ...common, e: jwk.e, n: jwk.n };
-    case "EC":
-      return { ...common, crv: jwk.crv, x: jwk.x, y: jwk.y };
-    case "OKP":
-      return { ...common, crv: jwk.crv, x: jwk.x };
-  }
 }
 
 function keyBindingError(

@@ -1,6 +1,8 @@
 node_modules/
 dist/
 .test-dist/
+.stryker-tmp/
+.superpowers/
 package-lock.json
 docs/superpowers/
 example/

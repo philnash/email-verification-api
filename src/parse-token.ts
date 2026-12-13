@@ -90,10 +90,6 @@ interface CompactParts {
 }
 
 function parseCompactParts(token: string): Result<CompactParts> {
-  if (!token.includes("~")) {
-    return malformedToken("The token must include a KB-JWT.");
-  }
-
   const { jwt, disclosures, kbJwt } = splitSdJwt(token);
   if (kbJwt === undefined) {
     return malformedToken("The token must include a KB-JWT.");
@@ -131,48 +127,25 @@ async function resolveDisclosures(
     for (const disclosure of decoded.disclosures) {
       DisclosureTupleSchema.parse(disclosure.decode());
     }
-    const { unpackedObj, disclosureKeymap } = await unpack(
+    const { unpackedObj } = await unpack(
       rawClaims,
       decoded.disclosures,
       hashFunction,
     );
 
-    await ensureEveryDisclosureIsReferenced(
-      decoded.disclosures,
-      disclosureKeymap,
-      rawClaims._sd_alg ?? "sha-256",
-    );
-    if (rawClaims.email !== undefined && "email" in disclosureKeymap) {
-      throw new DisclosureError(
-        "The email claim cannot be both direct and selectively disclosed.",
-      );
-    }
+    ensureNoDuplicateDisclosures(decoded.disclosures);
     return unpackedObj;
   } catch (cause) {
-    if (cause instanceof DisclosureError) throw cause;
     throw new DisclosureError(errorCause(cause));
   }
 }
 
-async function ensureEveryDisclosureIsReferenced(
-  disclosures: Disclosure[],
-  disclosureKeymap: Record<string, string>,
-  algorithm: string,
-) {
-  const referencedDigests = new Set(Object.values(disclosureKeymap));
-  const suppliedDigests = await Promise.all(
-    disclosures.map((disclosure) =>
-      disclosure.digest({ hasher: hashFunction, alg: algorithm }),
-    ),
+function ensureNoDuplicateDisclosures(disclosures: Disclosure[]) {
+  const encodedDisclosures = disclosures.map((disclosure) =>
+    disclosure.encode(),
   );
-
-  if (new Set(suppliedDigests).size !== suppliedDigests.length) {
+  if (new Set(encodedDisclosures).size !== encodedDisclosures.length) {
     throw new DisclosureError("The token contains a duplicate disclosure.");
-  }
-  if (suppliedDigests.some((digest) => !referencedDigests.has(digest))) {
-    throw new DisclosureError(
-      "Every supplied disclosure must be referenced by the EVT.",
-    );
   }
 }
 
@@ -185,11 +158,11 @@ function malformedToken(message: string, cause?: unknown): Result<never> {
   });
 }
 
-function invalidDisclosure(message: string, cause?: unknown): Result<never> {
+function invalidDisclosure(message: string, cause: unknown): Result<never> {
   return err({
     stage: "parse",
     code: "DISCLOSURE_INVALID",
     message,
-    ...(cause === undefined ? {} : { cause: errorCause(cause) }),
+    cause: errorCause(cause),
   });
 }

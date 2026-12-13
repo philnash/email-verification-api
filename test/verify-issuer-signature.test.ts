@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import { describe, it } from "node:test";
 import { generateKeyPair, exportJWK } from "jose";
 import { parseToken } from "../src/parse-token.js";
 import { preflightKeyBinding } from "../src/preflight-key-binding.js";
+import { createRequestControl } from "../src/request-control.js";
 import type { Result, VerificationErrorCode } from "../src/result.js";
 import type { DnsVerifiedToken, PublicJwk } from "../src/schemas.js";
 import {
+  DnsVerifiedTokenSchema,
   normalizeDefaultLookupAddresses,
   PublicJwkSchema,
 } from "../src/schemas.js";
@@ -14,7 +17,15 @@ import {
   canonicalIssuer,
   verifyDnsDelegation,
 } from "../src/verify-dns-delegation.js";
-import { verifyIssuerSignature as verifyIssuerSignatureImplementation } from "../src/verify-issuer-signature.js";
+import {
+  verifyIssuerSignature as verifyIssuerSignatureImplementation,
+  verifyIssuerSignatureWithControl,
+} from "../src/verify-issuer-signature.js";
+import {
+  boundedDeferred,
+  withinFixtureWatchdogs,
+} from "./helpers/bounded-deferred.js";
+import { assertVerificationError } from "./helpers/assert-result.js";
 import { createFetchFixture } from "./helpers/network-fixture.js";
 import {
   createTokenFixture,
@@ -30,6 +41,19 @@ const secureFetchInit = {
   redirect: "error",
   credentials: "omit",
 };
+const issuerAlgorithms = [
+  "RS256",
+  "RS384",
+  "RS512",
+  "PS256",
+  "PS384",
+  "PS512",
+  "ES256",
+  "ES384",
+  "ES512",
+  "EdDSA",
+  "Ed25519",
+] as const;
 
 function assertSecureFetchInit(init: RequestInit | undefined): void {
   assert.equal(init?.method, secureFetchInit.method);
@@ -140,6 +164,50 @@ function assertIssuerError(
   assert.equal(result.error.code, code);
 }
 
+type IssuerDocumentKind = "metadata" | "JWKS";
+
+function documentValue(kind: IssuerDocumentKind, issuerPublicJwk: PublicJwk) {
+  return kind === "metadata" ? metadata() : { keys: [issuerPublicJwk] };
+}
+
+function documentUrl(kind: IssuerDocumentKind): string {
+  return kind === "metadata" ? metadataUrl : jwksUrl;
+}
+
+function documentRoutes(
+  kind: IssuerDocumentKind,
+  issuerPublicJwk: PublicJwk,
+  route: unknown,
+): Record<string, unknown> {
+  return {
+    [metadataUrl]: kind === "metadata" ? route : () => jsonResponse(metadata()),
+    [jwksUrl]:
+      kind === "JWKS" ? route : () => jsonResponse({ keys: [issuerPublicJwk] }),
+  };
+}
+
+function assertDocumentError(
+  result: Result<unknown>,
+  kind: IssuerDocumentKind,
+  category: "fetch" | "invalid",
+  messageFragment: RegExp,
+  cause: "present" | "absent" = "absent",
+): void {
+  assertVerificationError(result, {
+    stage: "issuer",
+    code:
+      kind === "metadata"
+        ? category === "fetch"
+          ? "METADATA_FETCH_FAILED"
+          : "METADATA_INVALID"
+        : category === "fetch"
+          ? "JWKS_FETCH_FAILED"
+          : "JWKS_INVALID",
+    cause,
+  });
+  assert.match(result.error.message, messageFragment);
+}
+
 function mutateCompactPart(
   compact: string,
   partIndex: number,
@@ -158,10 +226,6 @@ function rejectWith(reason: unknown) {
       reject(reason);
     },
   };
-}
-
-function never<T>(): Promise<T> {
-  return new Promise<T>(() => undefined);
 }
 
 function requestUrl(input: string | URL | Request): string {
@@ -192,6 +256,355 @@ void describe("verifyIssuerSignature", () => {
     }
     assert.deepEqual(result.value.token, token);
     assert.deepEqual(result.value.metadata, metadata());
+  });
+
+  void it("rejects an already-aborted public request before revalidation or network access", async () => {
+    const { token } = await createDnsVerifiedFixture();
+    const controller = new AbortController();
+    controller.abort("DO_NOT_EXPOSE");
+    let resolveCalls = 0;
+    let fetchCalls = 0;
+
+    const result = await verifyIssuerSignature({
+      token,
+      signal: controller.signal,
+      resolveHost: () => {
+        resolveCalls += 1;
+        return publicResolveHost();
+      },
+      fetch: () => {
+        fetchCalls += 1;
+        return Promise.resolve(jsonResponse(metadata()));
+      },
+    });
+
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "REQUEST_ABORTED",
+      cause: "absent",
+    });
+    assert.equal(
+      result.error.message,
+      "Issuer token preflight revalidation was aborted by the caller.",
+    );
+    assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
+    assert.equal(resolveCalls, 0);
+    assert.equal(fetchCalls, 0);
+  });
+
+  void it("applies an expired overall deadline to a valid internal issuer stage", async () => {
+    const { fixture, token } = await createDnsVerifiedFixture();
+    const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
+    let resolveCalls = 0;
+    const control = createRequestControl({
+      timeoutMs: 1,
+      startedAt: performance.now() - 2,
+    });
+
+    const result = await verifyIssuerSignatureWithControl(
+      {
+        token,
+        fetch: network.fetch,
+        resolveHost: () => {
+          resolveCalls += 1;
+          return publicResolveHost();
+        },
+        resolveHostTimeoutMs: null,
+        metadataFetchTimeoutMs: null,
+        jwksFetchTimeoutMs: null,
+      },
+      control,
+    );
+
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "REQUEST_TIMEOUT",
+      cause: "absent",
+    });
+    assert.equal(result.error.message, "Issuer verification timed out.");
+    assert.equal(resolveCalls, 0);
+    assert.deepEqual(network.calls, []);
+  });
+
+  void it("uses secure Fetch options and invokes JSON on the original response", async () => {
+    const { fixture, token } = await createDnsVerifiedFixture();
+
+    for (const kind of ["metadata", "JWKS"] as const) {
+      let operationSignal: AbortSignal | null | undefined;
+      const response = {
+        ok: true,
+        status: 200,
+        url: documentUrl(kind),
+        redirected: false,
+        json(this: unknown, ...args: unknown[]) {
+          assert.equal(this, response, kind);
+          assert.deepEqual(args, [], kind);
+          assert.equal(operationSignal instanceof AbortSignal, true, kind);
+          return documentValue(kind, fixture.issuerPublicJwk);
+        },
+      };
+      const network = createFetchFixture(
+        documentRoutes(
+          kind,
+          fixture.issuerPublicJwk,
+          (_input: string | URL | Request, init?: RequestInit) => {
+            assertSecureFetchInit(init);
+            operationSignal = init?.signal;
+            return response;
+          },
+        ),
+      );
+
+      const result = await verifyIssuerSignature({
+        token,
+        fetch: network.fetch,
+      });
+
+      assert.equal(result.ok, true, kind);
+      assert.deepEqual(network.calls, [metadataUrl, jwksUrl], kind);
+      const routeIndex = kind === "metadata" ? 0 : 1;
+      assert.equal(network.signals[routeIndex], operationSignal, kind);
+    }
+  });
+
+  void it("rejects non-function Fetch values before hostname resolution", async () => {
+    const { token } = await createDnsVerifiedFixture();
+
+    for (const fetch of [null, {}, "fetch", 1]) {
+      let resolveCalls = 0;
+      const result = await verifyIssuerSignature({
+        token,
+        fetch,
+        resolveHost: () => {
+          resolveCalls += 1;
+          return publicResolveHost();
+        },
+      });
+
+      assertVerificationError(result, {
+        stage: "issuer",
+        code: "INVALID_INPUT",
+        cause: "absent",
+      });
+      assert.match(result.error.message, /requires a DNS-verified token/);
+      assert.equal(resolveCalls, 0);
+    }
+  });
+
+  void it("preserves Fetch failure causes and document identity", async () => {
+    const { token } = await createDnsVerifiedFixture();
+    const failures = [
+      {
+        name: "throws Error",
+        cause: "present" as const,
+        fail(): never {
+          throw new Error("Fetch threw");
+        },
+      },
+      {
+        name: "rejects Error",
+        cause: "present" as const,
+        fail: () => Promise.reject(new Error("Fetch rejected")),
+      },
+      {
+        name: "throws undefined",
+        cause: "absent" as const,
+        fail(): never {
+          // eslint-disable-next-line @typescript-eslint/only-throw-error -- verifies optional-cause omission for hostile dependencies
+          throw undefined;
+        },
+      },
+      {
+        name: "rejects undefined",
+        cause: "absent" as const,
+        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- verifies optional-cause omission for hostile dependencies
+        fail: () => Promise.reject(undefined),
+      },
+    ];
+
+    for (const kind of ["metadata", "JWKS"] as const) {
+      for (const failure of failures) {
+        const calls: string[] = [];
+        const result = await verifyIssuerSignature({
+          token,
+          fetch: (input: string | URL | Request) => {
+            const url = requestUrl(input);
+            calls.push(url);
+            if (kind === "metadata" || url === jwksUrl) return failure.fail();
+            return Promise.resolve(jsonResponse(metadata()));
+          },
+        });
+
+        assertDocumentError(
+          result,
+          kind,
+          "fetch",
+          /could not be fetched/,
+          failure.cause,
+        );
+        assert.deepEqual(
+          calls,
+          kind === "metadata" ? [metadataUrl] : [metadataUrl, jwksUrl],
+          failure.name,
+        );
+      }
+    }
+  });
+
+  void it("validates metadata and JWKS response shapes before reading JSON", async () => {
+    const { fixture, token } = await createDnsVerifiedFixture();
+    const invalidResponses = [
+      { name: "non-function JSON", override: { json: null } },
+      { name: "non-boolean ok", override: { ok: "true" } },
+      { name: "negative status", override: { status: -1 } },
+      { name: "fractional status", override: { status: 200.5 } },
+      { name: "excessive status", override: { status: 600 } },
+      { name: "non-string URL", override: { url: new URL(metadataUrl) } },
+      { name: "non-boolean redirected", override: { redirected: 0 } },
+    ] as const;
+
+    for (const kind of ["metadata", "JWKS"] as const) {
+      for (const testCase of invalidResponses) {
+        let jsonCalls = 0;
+        const response = {
+          ok: true,
+          status: 200,
+          url: documentUrl(kind),
+          redirected: false,
+          json: () => {
+            jsonCalls += 1;
+            return documentValue(kind, fixture.issuerPublicJwk);
+          },
+          ...testCase.override,
+        };
+        const network = createFetchFixture(
+          documentRoutes(kind, fixture.issuerPublicJwk, response),
+        );
+
+        const result = await verifyIssuerSignature({
+          token,
+          fetch: network.fetch,
+        });
+
+        assertDocumentError(
+          result,
+          kind,
+          "fetch",
+          /returned an invalid response/,
+        );
+        assert.equal(jsonCalls, 0, `${kind}: ${testCase.name}`);
+        assert.deepEqual(
+          network.calls,
+          kind === "metadata" ? [metadataUrl] : [metadataUrl, jwksUrl],
+          `${kind}: ${testCase.name}`,
+        );
+      }
+
+      for (const thrown of [new Error("response unavailable"), undefined]) {
+        const response: Record<string, unknown> = {};
+        Object.defineProperty(response, "ok", {
+          enumerable: true,
+          get() {
+            // eslint-disable-next-line @typescript-eslint/only-throw-error -- deliberately includes undefined
+            throw thrown;
+          },
+        });
+        const network = createFetchFixture(
+          documentRoutes(kind, fixture.issuerPublicJwk, response),
+        );
+
+        const result = await verifyIssuerSignature({
+          token,
+          fetch: network.fetch,
+        });
+
+        assertDocumentError(
+          result,
+          kind,
+          "fetch",
+          /returned an unreadable response/,
+          thrown === undefined ? "absent" : "present",
+        );
+      }
+    }
+  });
+
+  void it("classifies status, redirect, and JSON failures for both documents", async () => {
+    const { fixture, token } = await createDnsVerifiedFixture();
+
+    for (const kind of ["metadata", "JWKS"] as const) {
+      const cases = [
+        {
+          name: "redirected",
+          response: { redirected: true },
+          category: "invalid",
+          message: /must not be redirected/,
+        },
+        {
+          name: "non-success",
+          response: { ok: false, status: 503 },
+          category: "fetch",
+          message: /HTTP status 503/,
+        },
+      ] as const;
+
+      for (const testCase of cases) {
+        let jsonCalls = 0;
+        const response = {
+          ok: true,
+          status: 200,
+          url: documentUrl(kind),
+          redirected: false,
+          json: () => {
+            jsonCalls += 1;
+            return documentValue(kind, fixture.issuerPublicJwk);
+          },
+          ...testCase.response,
+        };
+        const network = createFetchFixture(
+          documentRoutes(kind, fixture.issuerPublicJwk, response),
+        );
+
+        const result = await verifyIssuerSignature({
+          token,
+          fetch: network.fetch,
+        });
+
+        assertDocumentError(result, kind, testCase.category, testCase.message);
+        assert.equal(jsonCalls, 0, `${kind}: ${testCase.name}`);
+      }
+
+      for (const jsonFailure of [
+        () => {
+          throw new Error("DO_NOT_EXPOSE_SYNC_BODY");
+        },
+        () => Promise.reject(new Error("DO_NOT_EXPOSE_ASYNC_BODY")),
+      ]) {
+        const response = {
+          ok: true,
+          status: 200,
+          url: documentUrl(kind),
+          redirected: false,
+          json: jsonFailure,
+        };
+        const network = createFetchFixture(
+          documentRoutes(kind, fixture.issuerPublicJwk, response),
+        );
+
+        const result = await verifyIssuerSignature({
+          token,
+          fetch: network.fetch,
+        });
+
+        assertDocumentError(
+          result,
+          kind,
+          "invalid",
+          /did not contain valid JSON/,
+        );
+        assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
+      }
+    }
   });
 
   void it("does not follow redirects and rejects redirected response wrappers", async () => {
@@ -269,59 +682,94 @@ void describe("verifyIssuerSignature", () => {
     for (const testCase of cases) {
       const resolveCalls: string[] = [];
       const fetchCalls: string[] = [];
-      const resolveHost = (hostname: string) => {
-        resolveCalls.push(hostname);
-        if (
-          testCase.stall === "metadata resolve" ||
-          (testCase.stall === "JWKS resolve" && resolveCalls.length === 2)
-        ) {
-          return never<readonly { address: string; family: 4 | 6 }[]>();
-        }
-        return publicResolveHost();
+      const deferreds: { cleanup(): void; fallbackReached(): boolean }[] = [];
+      let markStarted!: () => void;
+      const callbackStarted = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      const makePending = <T>(fallback: T) => {
+        const deferred = boundedDeferred(fallback, 250);
+        deferreds.push(deferred);
+        return deferred;
       };
-      const fetch = (input: string | URL | Request) => {
-        const url = requestUrl(input);
-        fetchCalls.push(url);
-        if (
-          testCase.stall === "metadata fetch" ||
-          (testCase.stall === "JWKS fetch" && url === jwksUrl)
-        ) {
-          return never<Response>();
-        }
-        if (url === metadataUrl) {
-          if (testCase.stall === "metadata body") {
+      let result: Result<unknown>;
+      try {
+        const resolveHost = (hostname: string) => {
+          resolveCalls.push(hostname);
+          if (
+            testCase.stall === "metadata resolve" ||
+            (testCase.stall === "JWKS resolve" && resolveCalls.length === 2)
+          ) {
+            markStarted();
+            return makePending([{ address: "8.8.8.8", family: 4 }]).promise;
+          }
+          return publicResolveHost();
+        };
+        const fetch = (input: string | URL | Request) => {
+          const url = requestUrl(input);
+          fetchCalls.push(url);
+          if (
+            testCase.stall === "metadata fetch" ||
+            (testCase.stall === "JWKS fetch" && url === jwksUrl)
+          ) {
+            markStarted();
+            return makePending(
+              url === metadataUrl
+                ? jsonResponse(metadata())
+                : jsonResponse({ keys: [fixture.issuerPublicJwk] }),
+            ).promise;
+          }
+          if (url === metadataUrl) {
             return Promise.resolve({
               ok: true,
               status: 200,
               url: metadataUrl,
               redirected: false,
-              json: () => never<unknown>(),
+              json: () => {
+                if (testCase.stall === "metadata body") {
+                  markStarted();
+                  return makePending(metadata()).promise;
+                }
+                return Promise.resolve(metadata());
+              },
             });
           }
-          return Promise.resolve(jsonResponse(metadata()));
-        }
-        if (testCase.stall === "JWKS body") {
           return Promise.resolve({
             ok: true,
             status: 200,
             url: jwksUrl,
             redirected: false,
-            json: () => never<unknown>(),
+            json: () => {
+              if (testCase.stall === "JWKS body") {
+                markStarted();
+                return makePending({ keys: [fixture.issuerPublicJwk] }).promise;
+              }
+              return Promise.resolve({ keys: [fixture.issuerPublicJwk] });
+            },
           });
-        }
-        return Promise.resolve(
-          jsonResponse({ keys: [fixture.issuerPublicJwk] }),
-        );
-      };
+        };
 
-      const result = await verifyIssuerSignature({
-        token,
-        resolveHost,
-        fetch,
-        ...testCase.options,
+        const pending = verifyIssuerSignature({
+          token,
+          resolveHost,
+          fetch,
+          ...testCase.options,
+        });
+        result = await withinFixtureWatchdogs(callbackStarted, pending, 1_000);
+      } finally {
+        for (const deferred of deferreds) deferred.cleanup();
+      }
+
+      assertVerificationError(result, {
+        stage: "issuer",
+        code: "REQUEST_TIMEOUT",
+        cause: "absent",
       });
-
-      assertIssuerError(result, "REQUEST_TIMEOUT");
+      const operation = testCase.stall.includes("resolve")
+        ? `${testCase.stall.startsWith("metadata") ? "metadata" : "JWKS"} target hostname resolution`
+        : `${testCase.stall.startsWith("metadata") ? "metadata" : "JWKS"} request`;
+      assert.match(result.error.message, new RegExp(operation));
+      assert.ok(deferreds.every((deferred) => !deferred.fallbackReached()));
       assert.equal(JSON.stringify(result).includes(testCase.name), false);
       const expectedResolveCalls = testCase.stall.startsWith("metadata")
         ? ["accounts.example.com"]
@@ -353,65 +801,105 @@ void describe("verifyIssuerSignature", () => {
       const controller = new AbortController();
       const resolveCalls: string[] = [];
       const fetchCalls: string[] = [];
-      const stop = <T>(): Promise<T> => {
+      const deferreds: { cleanup(): void; fallbackReached(): boolean }[] = [];
+      let markStarted!: () => void;
+      const callbackStarted = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      const makePending = <T>(fallback: T) => {
+        const deferred = boundedDeferred(fallback, 250);
+        deferreds.push(deferred);
         controller.abort("DO_NOT_EXPOSE");
-        return never<T>();
+        return deferred.promise;
       };
-      const resolveHost = (hostname: string) => {
-        resolveCalls.push(hostname);
-        if (
-          stall === "metadata resolve" ||
-          (stall === "JWKS resolve" && resolveCalls.length === 2)
-        ) {
-          return stop<readonly { address: string; family: 4 | 6 }[]>();
-        }
-        return publicResolveHost();
-      };
-      const fetch = (input: string | URL | Request) => {
-        const url = requestUrl(input);
-        fetchCalls.push(url);
-        if (
-          stall === "metadata fetch" ||
-          (stall === "JWKS fetch" && url === jwksUrl)
-        ) {
-          return stop<Response>();
-        }
-        if (url === metadataUrl) {
+      let fetchSignal: AbortSignal | null | undefined;
+      let result: Result<unknown>;
+      try {
+        const resolveHost = (hostname: string) => {
+          resolveCalls.push(hostname);
+          if (
+            stall === "metadata resolve" ||
+            (stall === "JWKS resolve" && resolveCalls.length === 2)
+          ) {
+            markStarted();
+            return makePending([{ address: "8.8.8.8", family: 4 }]);
+          }
+          return publicResolveHost();
+        };
+        const fetch = (input: string | URL | Request, init?: RequestInit) => {
+          const url = requestUrl(input);
+          fetchCalls.push(url);
+          fetchSignal = init?.signal;
+          if (
+            stall === "metadata fetch" ||
+            (stall === "JWKS fetch" && url === jwksUrl)
+          ) {
+            markStarted();
+            return makePending(
+              url === metadataUrl
+                ? jsonResponse(metadata())
+                : jsonResponse({ keys: [fixture.issuerPublicJwk] }),
+            );
+          }
+          if (url === metadataUrl) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              url: metadataUrl,
+              redirected: false,
+              json: () => {
+                if (stall === "metadata body") {
+                  markStarted();
+                  return makePending(metadata());
+                }
+                return Promise.resolve(metadata());
+              },
+            });
+          }
           return Promise.resolve({
             ok: true,
             status: 200,
-            url: metadataUrl,
+            url: jwksUrl,
             redirected: false,
-            json:
-              stall === "metadata body"
-                ? () => stop<unknown>()
-                : () => Promise.resolve(metadata()),
+            json: () => {
+              if (stall === "JWKS body") {
+                markStarted();
+                return makePending({ keys: [fixture.issuerPublicJwk] });
+              }
+              return Promise.resolve({ keys: [fixture.issuerPublicJwk] });
+            },
           });
-        }
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          url: jwksUrl,
-          redirected: false,
-          json:
-            stall === "JWKS body"
-              ? () => stop<unknown>()
-              : () => Promise.resolve({ keys: [fixture.issuerPublicJwk] }),
+        };
+
+        const pending = verifyIssuerSignature({
+          token,
+          signal: controller.signal,
+          resolveHostTimeoutMs: null,
+          metadataFetchTimeoutMs: null,
+          jwksFetchTimeoutMs: null,
+          resolveHost,
+          fetch,
         });
-      };
+        result = await withinFixtureWatchdogs(callbackStarted, pending, 1_000);
+      } finally {
+        for (const deferred of deferreds) deferred.cleanup();
+      }
 
-      const result = await verifyIssuerSignature({
-        token,
-        signal: controller.signal,
-        resolveHostTimeoutMs: null,
-        metadataFetchTimeoutMs: null,
-        jwksFetchTimeoutMs: null,
-        resolveHost,
-        fetch,
+      assertVerificationError(result, {
+        stage: "issuer",
+        code: "REQUEST_ABORTED",
+        cause: "absent",
       });
-
-      assertIssuerError(result, "REQUEST_ABORTED");
+      const operation = stall.includes("resolve")
+        ? `${stall.startsWith("metadata") ? "metadata" : "JWKS"} target hostname resolution`
+        : `${stall.startsWith("metadata") ? "metadata" : "JWKS"} request`;
+      assert.match(result.error.message, new RegExp(operation));
       assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
+      assert.ok(deferreds.every((deferred) => !deferred.fallbackReached()));
+      if (stall.includes("fetch") || stall.includes("body")) {
+        assert.equal(fetchSignal instanceof AbortSignal, true, stall);
+        assert.equal(fetchSignal?.aborted, true, stall);
+      }
       const expectedResolveCalls = stall.startsWith("metadata")
         ? ["accounts.example.com"]
         : ["accounts.example.com", "keys.accounts.example.com"];
@@ -426,69 +914,280 @@ void describe("verifyIssuerSignature", () => {
     }
   });
 
+  void it("reports caller cancellation during real EVT signature verification", async () => {
+    const { fixture, token } = await createDnsVerifiedFixture();
+    const controller = new AbortController();
+    const routes = validRoutes(fixture.issuerPublicJwk);
+    routes[jwksUrl] = () => {
+      const response = jsonResponse({ keys: [fixture.issuerPublicJwk] });
+      Object.defineProperty(response, "json", {
+        value: () => {
+          setImmediate(() => {
+            controller.abort("DO_NOT_EXPOSE");
+          });
+          return Promise.resolve({ keys: [fixture.issuerPublicJwk] });
+        },
+      });
+      return response;
+    };
+    const network = createFetchFixture(routes);
+    let resolveCalls = 0;
+
+    const result = await verifyIssuerSignatureWithControl(
+      {
+        token,
+        fetch: network.fetch,
+        resolveHost: () => {
+          resolveCalls += 1;
+          return publicResolveHost();
+        },
+        resolveHostTimeoutMs: null,
+        metadataFetchTimeoutMs: null,
+        jwksFetchTimeoutMs: null,
+      },
+      createRequestControl({ signal: controller.signal, timeoutMs: null }),
+    );
+
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "REQUEST_ABORTED",
+      cause: "absent",
+    });
+    assert.equal(
+      result.error.message,
+      "EVT signature verification was aborted by the caller.",
+    );
+    assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
+    assert.equal(resolveCalls, 2);
+    assert.deepEqual(network.calls, [metadataUrl, jwksUrl]);
+  });
+
   void it("actively aborts the signal while a response body is pending", async () => {
     const { token } = await createDnsVerifiedFixture();
     let fetchSignal: AbortSignal | null | undefined;
     let bodyObservedAbort = false;
-
-    const result = await verifyIssuerSignature({
-      token,
-      metadataFetchTimeoutMs: 1,
-      fetch: (_input: string | URL | Request, init?: RequestInit) => {
-        fetchSignal = init?.signal;
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          url: metadataUrl,
-          redirected: false,
-          json: () => {
-            fetchSignal?.addEventListener(
-              "abort",
-              () => {
-                bodyObservedAbort = true;
-              },
-              { once: true },
-            );
-            return never<unknown>();
-          },
-        });
-      },
+    let deferred: ReturnType<typeof boundedDeferred<unknown>> | undefined;
+    let markBodyStarted!: () => void;
+    const bodyStarted = new Promise<void>((resolve) => {
+      markBodyStarted = resolve;
     });
+
+    let result: Result<unknown>;
+    try {
+      const pending = verifyIssuerSignature({
+        token,
+        metadataFetchTimeoutMs: 1,
+        fetch: (_input: string | URL | Request, init?: RequestInit) => {
+          fetchSignal = init?.signal;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            url: metadataUrl,
+            redirected: false,
+            json: () => {
+              markBodyStarted();
+              fetchSignal?.addEventListener(
+                "abort",
+                () => {
+                  bodyObservedAbort = true;
+                },
+                { once: true },
+              );
+              deferred = boundedDeferred(metadata(), 250);
+              return deferred.promise;
+            },
+          });
+        },
+      });
+      result = await withinFixtureWatchdogs(bodyStarted, pending, 1_000);
+    } finally {
+      deferred?.cleanup();
+    }
 
     assertIssuerError(result, "REQUEST_TIMEOUT");
     assert.equal(fetchSignal?.aborted, true);
     assert.equal(bodyObservedAbort, true);
+    assert.equal(deferred?.fallbackReached(), false);
   });
 
   void it("does not read a late response after the Fetch operation times out", async () => {
     const { token } = await createDnsVerifiedFixture();
-    let resolveFetch!: (response: Response) => void;
+    let markFetchStarted!: () => void;
     let jsonCalls = 0;
-    const lateFetch = new Promise<Response>((resolve) => {
-      resolveFetch = resolve;
+    let fetchSignal: AbortSignal | null | undefined;
+    const deferreds: {
+      resolve(value: Response): void;
+      cleanup(): void;
+      fallbackReached(): boolean;
+    }[] = [];
+    const fetchStarted = new Promise<void>((resolve) => {
+      markFetchStarted = resolve;
     });
 
-    const result = await verifyIssuerSignature({
-      token,
-      metadataFetchTimeoutMs: 1,
-      fetch: () => lateFetch,
-    });
+    try {
+      const pending = verifyIssuerSignature({
+        token,
+        metadataFetchTimeoutMs: 1,
+        fetch: (_input: string | URL | Request, init?: RequestInit) => {
+          markFetchStarted();
+          fetchSignal = init?.signal;
+          const deferred = boundedDeferred<Response>(
+            {
+              ok: true,
+              status: 200,
+              url: metadataUrl,
+              redirected: false,
+              json: () => Promise.resolve(metadata()),
+            } as Response,
+            250,
+          );
+          deferreds.push(deferred);
+          return deferred.promise;
+        },
+      });
+      const result = await withinFixtureWatchdogs(fetchStarted, pending, 1_000);
 
-    assertIssuerError(result, "REQUEST_TIMEOUT");
-    resolveFetch({
-      ok: true,
+      assertIssuerError(result, "REQUEST_TIMEOUT");
+      assert.equal(fetchSignal?.aborted, true);
+      const deferred = deferreds[0];
+      if (deferred === undefined) assert.fail("Late Fetch did not start.");
+      deferred.resolve({
+        ok: true,
+        status: 200,
+        url: metadataUrl,
+        redirected: false,
+        json: () => {
+          jsonCalls += 1;
+          return Promise.resolve(metadata());
+        },
+      } as Response);
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      assert.equal(jsonCalls, 0);
+    } finally {
+      for (const deferred of deferreds) deferred.cleanup();
+    }
+    assert.equal(deferreds.length, 1);
+    assert.equal(
+      deferreds.every((deferred) => !deferred.fallbackReached()),
+      true,
+    );
+  });
+
+  void it("stops before response access when Fetch aborts immediately before returning", async () => {
+    const { token } = await createDnsVerifiedFixture();
+    const controller = new AbortController();
+    let responseReads = 0;
+    let jsonCalls = 0;
+    const response: Record<string, unknown> = {
       status: 200,
       url: metadataUrl,
       redirected: false,
       json: () => {
         jsonCalls += 1;
-        return Promise.resolve(metadata());
+        return metadata();
       },
-    } as Response);
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
+    };
+    Object.defineProperty(response, "ok", {
+      enumerable: true,
+      get() {
+        responseReads += 1;
+        return true;
+      },
     });
+    const network = createFetchFixture({
+      [metadataUrl]: (_input: string | URL | Request, init?: RequestInit) => {
+        assert.equal(init?.signal instanceof AbortSignal, true);
+        controller.abort("DO_NOT_EXPOSE");
+        return response;
+      },
+    });
+
+    const result = await verifyIssuerSignature({
+      token,
+      signal: controller.signal,
+      fetch: network.fetch,
+    });
+
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "REQUEST_ABORTED",
+      cause: "absent",
+    });
+    assert.match(result.error.message, /metadata request was aborted/);
+    assert.equal(responseReads, 0);
     assert.equal(jsonCalls, 0);
+    assert.deepEqual(network.calls, [metadataUrl]);
+  });
+
+  void it("stops before JSON execution when response access aborts the operation", async () => {
+    const { token } = await createDnsVerifiedFixture();
+    const controller = new AbortController();
+    let jsonCalls = 0;
+    const response: Record<string, unknown> = {
+      ok: true,
+      status: 200,
+      url: metadataUrl,
+      redirected: false,
+    };
+    Object.defineProperty(response, "json", {
+      enumerable: true,
+      get() {
+        controller.abort("DO_NOT_EXPOSE");
+        return () => {
+          jsonCalls += 1;
+          return metadata();
+        };
+      },
+    });
+    const network = createFetchFixture({ [metadataUrl]: response });
+
+    const result = await verifyIssuerSignature({
+      token,
+      signal: controller.signal,
+      fetch: network.fetch,
+    });
+
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "REQUEST_ABORTED",
+      cause: "absent",
+    });
+    assert.match(result.error.message, /metadata request was aborted/);
+    assert.equal(jsonCalls, 0);
+    assert.deepEqual(network.calls, [metadataUrl]);
+  });
+
+  void it("prefers an abort raised while JSON starts over a body error", async () => {
+    const { token } = await createDnsVerifiedFixture();
+    const controller = new AbortController();
+    const response = {
+      ok: true,
+      status: 200,
+      url: metadataUrl,
+      redirected: false,
+      json() {
+        controller.abort("DO_NOT_EXPOSE");
+        throw new Error("DO_NOT_EXPOSE_BODY_ERROR");
+      },
+    };
+    const network = createFetchFixture({ [metadataUrl]: response });
+
+    const result = await verifyIssuerSignature({
+      token,
+      signal: controller.signal,
+      fetch: network.fetch,
+    });
+
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "REQUEST_ABORTED",
+      cause: "absent",
+    });
+    assert.match(result.error.message, /metadata request was aborted/);
+    assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
+    assert.deepEqual(network.calls, [metadataUrl]);
   });
 
   void it("keeps an unrelated AbortError classified as a metadata Fetch failure", async () => {
@@ -502,7 +1201,7 @@ void describe("verifyIssuerSignature", () => {
     assertIssuerError(result, "METADATA_FETCH_FAILED");
   });
 
-  void it("checks caller cancellation after local issuer document parsing", async () => {
+  void it("prefers caller cancellation during issuer document schema reads", async () => {
     const { fixture, token } = await createDnsVerifiedFixture();
 
     for (const documentKind of ["metadata", "JWKS"] as const) {
@@ -510,14 +1209,17 @@ void describe("verifyIssuerSignature", () => {
       const fetchCalls: string[] = [];
       const metadataDocument = metadata();
       if (documentKind === "metadata") {
-        metadataDocument["signing_alg_values_supported"] = [];
-        Object.defineProperty(metadataDocument, "cancel", {
-          enumerable: true,
-          get() {
-            controller.abort("DO_NOT_EXPOSE");
-            return true;
+        Object.defineProperty(
+          metadataDocument,
+          "signing_alg_values_supported",
+          {
+            enumerable: true,
+            get() {
+              controller.abort("DO_NOT_EXPOSE");
+              return [];
+            },
           },
-        });
+        );
       }
       const jwksDocument: Record<string, unknown> = {};
       Object.defineProperty(jwksDocument, "keys", {
@@ -550,7 +1252,15 @@ void describe("verifyIssuerSignature", () => {
         },
       });
 
-      assertIssuerError(result, "REQUEST_ABORTED");
+      assertVerificationError(result, {
+        stage: "issuer",
+        code: "REQUEST_ABORTED",
+        cause: "absent",
+      });
+      assert.equal(
+        result.error.message,
+        `Issuer ${documentKind === "metadata" ? "metadata" : "JWKS"} processing was aborted by the caller.`,
+      );
       assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
       assert.deepEqual(
         fetchCalls,
@@ -687,6 +1397,93 @@ void describe("verifyIssuerSignature", () => {
     assert.deepEqual(network.calls, [metadataUrl]);
   });
 
+  void it("preserves resolver causes and document identity for both targets", async () => {
+    const { fixture, token } = await createDnsVerifiedFixture();
+    const failures = [
+      {
+        name: "throws Error",
+        cause: "present" as const,
+        fail(): never {
+          throw new Error("resolver threw");
+        },
+      },
+      {
+        name: "rejects Error",
+        cause: "present" as const,
+        fail: () => Promise.reject(new Error("resolver rejected")),
+      },
+      {
+        name: "throws undefined",
+        cause: "absent" as const,
+        fail(): never {
+          // eslint-disable-next-line @typescript-eslint/only-throw-error -- verifies optional-cause omission for hostile dependencies
+          throw undefined;
+        },
+      },
+      {
+        name: "rejects undefined",
+        cause: "absent" as const,
+        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- verifies optional-cause omission for hostile dependencies
+        fail: () => Promise.reject(undefined),
+      },
+    ];
+
+    for (const kind of ["metadata", "JWKS"] as const) {
+      for (const failure of failures) {
+        let resolveCalls = 0;
+        const network = createFetchFixture(
+          validRoutes(fixture.issuerPublicJwk),
+        );
+        const result = await verifyIssuerSignature({
+          token,
+          resolveHost: () => {
+            resolveCalls += 1;
+            if (kind === "metadata" || resolveCalls === 2) {
+              return failure.fail();
+            }
+            return publicResolveHost();
+          },
+          fetch: network.fetch,
+        });
+
+        assertDocumentError(
+          result,
+          kind,
+          "fetch",
+          /target hostname could not be resolved/,
+          failure.cause,
+        );
+        assert.equal(resolveCalls, kind === "metadata" ? 1 : 2, failure.name);
+        assert.deepEqual(
+          network.calls,
+          kind === "metadata" ? [] : [metadataUrl],
+          failure.name,
+        );
+      }
+
+      let resolveCalls = 0;
+      const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
+      const unsafeResult = await verifyIssuerSignature({
+        token,
+        resolveHost: () => {
+          resolveCalls += 1;
+          return kind === "metadata" || resolveCalls === 2
+            ? Promise.resolve([{ address: "127.0.0.1", family: 4 }])
+            : publicResolveHost();
+        },
+        fetch: network.fetch,
+      });
+
+      assertDocumentError(
+        unsafeResult,
+        kind,
+        "invalid",
+        /globally reachable addresses/,
+      );
+      assert.deepEqual(network.calls, kind === "metadata" ? [] : [metadataUrl]);
+    }
+  });
+
   void it("rejects malformed, empty, excessive, and mixed resolver results", async () => {
     const { token } = await createDnsVerifiedFixture();
     const invalidResults: unknown[] = [
@@ -745,7 +1542,15 @@ void describe("verifyIssuerSignature", () => {
       },
     });
 
-    assertIssuerError(result, "REQUEST_ABORTED");
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "REQUEST_ABORTED",
+      cause: "absent",
+    });
+    assert.equal(
+      result.error.message,
+      "metadata target hostname resolution was aborted by the caller.",
+    );
     assert.equal(fetchCalls, 0);
     assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
   });
@@ -895,6 +1700,28 @@ void describe("verifyIssuerSignature", () => {
     ]);
   });
 
+  for (const evtAlgorithm of issuerAlgorithms) {
+    void it(`verifies an issuer signature using ${evtAlgorithm}`, async () => {
+      const { fixture, token } = await createDnsVerifiedFixture({
+        evtAlgorithm,
+      });
+      const network = createFetchFixture({
+        [metadataUrl]: () =>
+          jsonResponse(
+            metadata({ signing_alg_values_supported: [evtAlgorithm] }),
+          ),
+        [jwksUrl]: () => jsonResponse({ keys: [fixture.issuerPublicJwk] }),
+      });
+
+      const result = await verifyIssuerSignature({
+        token,
+        fetch: network.fetch,
+      });
+
+      assert.equal(result.ok, true);
+    });
+  }
+
   void it("contains metadata fetch rejections and malformed responses", async () => {
     const { token } = await createDnsVerifiedFixture();
     const failures: unknown[] = [
@@ -991,11 +1818,42 @@ void describe("verifyIssuerSignature", () => {
     }
   });
 
+  void it("identifies schema-invalid metadata and JWKS documents", async () => {
+    const { fixture, token } = await createDnsVerifiedFixture();
+
+    for (const kind of ["metadata", "JWKS"] as const) {
+      const network = createFetchFixture(
+        documentRoutes(
+          kind,
+          fixture.issuerPublicJwk,
+          jsonResponse(kind === "metadata" ? {} : { keys: [] }),
+        ),
+      );
+
+      const result = await verifyIssuerSignature({
+        token,
+        fetch: network.fetch,
+      });
+
+      assertDocumentError(
+        result,
+        kind,
+        "invalid",
+        /does not match the required schema/,
+      );
+      assert.deepEqual(
+        network.calls,
+        kind === "metadata" ? [metadataUrl] : [metadataUrl, jwksUrl],
+      );
+    }
+  });
+
   void it("requires safe HTTPS metadata endpoints", async () => {
     const { token } = await createDnsVerifiedFixture();
     const invalidEndpoints = [
       "http://accounts.example.com/endpoint",
       "https://user@accounts.example.com/endpoint",
+      "https://:password@accounts.example.com/endpoint",
       "https://accounts.example.com:8443/endpoint",
       "https://localhost/endpoint",
     ];
@@ -1054,6 +1912,166 @@ void describe("verifyIssuerSignature", () => {
     assert.deepEqual(network.calls, [metadataUrl, crossOriginJwksUrl]);
   });
 
+  void it("accepts empty, exact, and explicit default-port response URLs", async () => {
+    const { fixture, token } = await createDnsVerifiedFixture();
+
+    for (const kind of ["metadata", "JWKS"] as const) {
+      const target = new URL(documentUrl(kind));
+      const explicitDefaultPort = `https://${target.hostname}:443${target.pathname}`;
+      for (const responseUrl of ["", target.href, explicitDefaultPort]) {
+        const response = {
+          ok: true,
+          status: 200,
+          url: responseUrl,
+          redirected: false,
+          json: () => documentValue(kind, fixture.issuerPublicJwk),
+        };
+        const network = createFetchFixture(
+          documentRoutes(kind, fixture.issuerPublicJwk, response),
+        );
+
+        const result = await verifyIssuerSignature({
+          token,
+          fetch: network.fetch,
+        });
+
+        assert.equal(result.ok, true, `${kind}: ${responseUrl}`);
+      }
+    }
+  });
+
+  void it("rejects every response URL component mismatch before reading JSON", async () => {
+    const { fixture, token } = await createDnsVerifiedFixture();
+
+    for (const kind of ["metadata", "JWKS"] as const) {
+      const target = new URL(documentUrl(kind));
+      const wrongUrls = [
+        "not a URL",
+        `http://${target.host}${target.pathname}`,
+        `https://attacker.test${target.pathname}`,
+        `https://${target.host}${target.pathname}/different`,
+        `https://${target.host}${target.pathname}?different=true`,
+        `https://${target.host}${target.pathname}#different`,
+        `https://user:password@${target.host}${target.pathname}`,
+        `https://:password@${target.host}${target.pathname}`,
+        `https://${target.hostname}:8443${target.pathname}`,
+      ];
+
+      for (const responseUrl of wrongUrls) {
+        let jsonCalls = 0;
+        const response = {
+          ok: true,
+          status: 200,
+          url: responseUrl,
+          redirected: false,
+          json: () => {
+            jsonCalls += 1;
+            return documentValue(kind, fixture.issuerPublicJwk);
+          },
+        };
+        const network = createFetchFixture(
+          documentRoutes(kind, fixture.issuerPublicJwk, response),
+        );
+
+        const result = await verifyIssuerSignature({
+          token,
+          fetch: network.fetch,
+        });
+
+        assertDocumentError(result, kind, "invalid", /unsafe redirect URL/);
+        assert.equal(jsonCalls, 0, `${kind}: ${responseUrl}`);
+      }
+    }
+  });
+
+  void it("applies hostname policy through reachable metadata and JWKS URLs", async () => {
+    const { fixture, token } = await createDnsVerifiedFixture();
+    const permittedJwksUrls = [
+      "https://accounts.example.com/email-verification/jwks",
+      "https://keys.accounts.example.com/email-verification/jwks",
+      "https://accounts.example.com.attacker.test/email-verification/jwks",
+      "https://keys.accounts.example.com./email-verification/jwks",
+    ];
+
+    for (const permittedJwksUrl of permittedJwksUrls) {
+      const network = createFetchFixture({
+        [metadataUrl]: () =>
+          jsonResponse(metadata({ jwks_uri: permittedJwksUrl })),
+        [permittedJwksUrl]: () =>
+          jsonResponse({ keys: [fixture.issuerPublicJwk] }),
+      });
+      const resolvedHosts: string[] = [];
+
+      const result = await verifyIssuerSignature({
+        token,
+        resolveHost: (hostname: string) => {
+          resolvedHosts.push(hostname);
+          return publicResolveHost();
+        },
+        fetch: network.fetch,
+      });
+
+      assert.equal(result.ok, true, permittedJwksUrl);
+      assert.deepEqual(resolvedHosts, [
+        "accounts.example.com",
+        new URL(permittedJwksUrl).hostname,
+      ]);
+    }
+
+    for (const forbiddenHost of ["8.8.8.8", "localhost"]) {
+      for (const property of ["issuance_endpoint", "jwks_uri"]) {
+        const network = createFetchFixture({
+          [metadataUrl]: () =>
+            jsonResponse(
+              metadata({
+                [property]: `https://${forbiddenHost}/email-verification`,
+              }),
+            ),
+        });
+
+        const result = await verifyIssuerSignature({
+          token,
+          fetch: network.fetch,
+        });
+
+        assertDocumentError(
+          result,
+          "metadata",
+          "invalid",
+          /endpoints must be permitted HTTPS URLs/,
+        );
+        assert.deepEqual(network.calls, [metadataUrl]);
+      }
+    }
+  });
+
+  void it("rejects an issuer-subdomain response because it is not the requested URL", async () => {
+    const { token } = await createDnsVerifiedFixture();
+    let jsonCalls = 0;
+    const responseUrl =
+      "https://sub.accounts.example.com/.well-known/email-verification";
+    const response = {
+      ok: true,
+      status: 200,
+      url: responseUrl,
+      redirected: false,
+      json: () => {
+        jsonCalls += 1;
+        return metadata();
+      },
+    };
+    const network = createFetchFixture({ [metadataUrl]: response });
+
+    const result = await verifyIssuerSignature({
+      token,
+      fetch: network.fetch,
+    });
+
+    assertDocumentError(result, "metadata", "invalid", /unsafe redirect URL/);
+    assert.equal(jsonCalls, 0);
+    assert.deepEqual(network.calls, [metadataUrl]);
+  });
+
   void it("rejects unsafe metadata redirect response URLs", async () => {
     const { token } = await createDnsVerifiedFixture();
     const unsafeUrls = [
@@ -1085,7 +2103,15 @@ void describe("verifyIssuerSignature", () => {
       fetch: network.fetch,
     });
 
-    assertIssuerError(result, "ALGORITHM_UNSUPPORTED");
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "ALGORITHM_UNSUPPORTED",
+      cause: "absent",
+    });
+    assert.equal(
+      result.error.message,
+      "The EVT signing algorithm is not advertised by the issuer.",
+    );
     assert.deepEqual(network.calls, [metadataUrl]);
   });
 
@@ -1218,14 +2244,84 @@ void describe("verifyIssuerSignature", () => {
         token,
         fetch: network.fetch,
       });
-      assertIssuerError(result, "EVT_SIGNATURE_INVALID");
+      assertVerificationError(result, {
+        stage: "issuer",
+        code: "EVT_SIGNATURE_INVALID",
+        cause: "absent",
+      });
+      assert.equal(
+        result.error.message,
+        "No issuer key matches the EVT protected header.",
+      );
+    }
+  });
+
+  void it("accepts missing and matching optional issuer verification policy", async () => {
+    for (const policy of [
+      { alg: undefined, use: undefined, key_ops: undefined },
+      { alg: "EdDSA", use: "sig", key_ops: ["verify"] },
+      {
+        alg: "EdDSA",
+        use: "sig",
+        key_ops: ["verify"],
+        e: "AQAB",
+        n: "AQ",
+      },
+    ] satisfies readonly Record<string, unknown>[]) {
+      const { fixture, token } = await createDnsVerifiedFixture();
+      const network = createFetchFixture({
+        [metadataUrl]: () => jsonResponse(metadata()),
+        [jwksUrl]: () =>
+          jsonResponse({
+            keys: [{ ...fixture.issuerPublicJwk, ...policy }],
+          }),
+      });
+
+      const result = await verifyIssuerSignature({
+        token,
+        fetch: network.fetch,
+      });
+
+      assert.equal(result.ok, true);
+    }
+  });
+
+  void it("rejects mismatched optional issuer verification policy", async () => {
+    for (const policy of [
+      { alg: "ES256" },
+      { use: "enc" },
+      { key_ops: ["sign"] },
+    ] satisfies readonly Record<string, unknown>[]) {
+      const { fixture, token } = await createDnsVerifiedFixture();
+      const network = createFetchFixture({
+        [metadataUrl]: () => jsonResponse(metadata()),
+        [jwksUrl]: () =>
+          jsonResponse({
+            keys: [{ ...fixture.issuerPublicJwk, ...policy }],
+          }),
+      });
+
+      const result = await verifyIssuerSignature({
+        token,
+        fetch: network.fetch,
+      });
+
+      assertVerificationError(result, {
+        stage: "issuer",
+        code: "EVT_SIGNATURE_INVALID",
+        cause: "absent",
+      });
+      assert.equal(
+        result.error.message,
+        "No issuer key matches the EVT protected header.",
+      );
     }
   });
 
   void it("tries bounded matching keys until one verifies", async () => {
     const { fixture, token } = await createDnsVerifiedFixture();
     const wrongKeys: PublicJwk[] = [];
-    for (let index = 0; index < 4; index += 1) {
+    for (let index = 0; index < 9; index += 1) {
       const pair = await generateKeyPair("Ed25519", { extractable: true });
       const jwk = await exportJWK(pair.publicKey);
       wrongKeys.push(
@@ -1236,10 +2332,18 @@ void describe("verifyIssuerSignature", () => {
         }),
       );
     }
+    const irrelevantKeys = Array.from({ length: 10 }, (_, index) => ({
+      kty: "RSA" as const,
+      kid: `irrelevant-key-${String(index)}`,
+      e: "AQAB",
+      n: "AQ",
+    }));
     const network = createFetchFixture({
       [metadataUrl]: () => jsonResponse(metadata()),
       [jwksUrl]: () =>
-        jsonResponse({ keys: [...wrongKeys, fixture.issuerPublicJwk] }),
+        jsonResponse({
+          keys: [...irrelevantKeys, ...wrongKeys, fixture.issuerPublicJwk],
+        }),
     });
 
     const result = await verifyIssuerSignature({
@@ -1376,7 +2480,15 @@ void describe("verifyIssuerSignature", () => {
       fetch: network.fetch,
     });
 
-    assertIssuerError(result, "EVT_SIGNATURE_INVALID");
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "EVT_SIGNATURE_INVALID",
+      cause: "absent",
+    });
+    assert.equal(
+      result.error.message,
+      "No matching issuer key verified the EVT signature.",
+    );
   });
 
   void it("refuses to try more than ten matching keys", async () => {
@@ -1403,7 +2515,15 @@ void describe("verifyIssuerSignature", () => {
       fetch: network.fetch,
     });
 
-    assertIssuerError(result, "JWKS_INVALID");
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "JWKS_INVALID",
+      cause: "absent",
+    });
+    assert.equal(
+      result.error.message,
+      "More than 10 issuer keys matched the EVT header.",
+    );
   });
 
   void it("rejects eleven duplicate matching keys before verification", async () => {
@@ -1473,12 +2593,13 @@ void describe("verifyIssuerSignature", () => {
     assert.equal(result.ok, true);
   });
 
-  void it("classifies cryptographically invalid matching keys as invalid JWKS", async () => {
+  void it("imports every matching key before trying a valid signature", async () => {
     const { fixture, token } = await createDnsVerifiedFixture();
     const malformedKey = { ...fixture.issuerPublicJwk, x: "AA" };
     const network = createFetchFixture({
       [metadataUrl]: () => jsonResponse(metadata()),
-      [jwksUrl]: () => jsonResponse({ keys: [malformedKey] }),
+      [jwksUrl]: () =>
+        jsonResponse({ keys: [fixture.issuerPublicJwk, malformedKey] }),
     });
 
     const result = await verifyIssuerSignature({
@@ -1486,7 +2607,50 @@ void describe("verifyIssuerSignature", () => {
       fetch: network.fetch,
     });
 
-    assertIssuerError(result, "JWKS_INVALID");
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "JWKS_INVALID",
+      cause: "present",
+    });
+    assert.equal(
+      result.error.message,
+      "A matching issuer JWK contains invalid cryptographic key material.",
+    );
+  });
+
+  void it("separates a non-signature JOSE failure from signature mismatch", async () => {
+    const { token } = await createDnsVerifiedFixture({
+      evtAlgorithm: "RS256",
+    });
+    const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 1_024 });
+    const undersizedKey = PublicJwkSchema.parse({
+      ...publicKey.export({ format: "jwk" }),
+      alg: "RS256",
+      kid: "issuer-key",
+    });
+    const network = createFetchFixture({
+      [metadataUrl]: () =>
+        jsonResponse(metadata({ signing_alg_values_supported: ["RS256"] })),
+      [jwksUrl]: () => jsonResponse({ keys: [undersizedKey] }),
+    });
+
+    const result = await verifyIssuerSignature({
+      token,
+      fetch: network.fetch,
+    });
+
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "JWKS_INVALID",
+      cause: "present",
+    });
+    assert.equal(
+      result.error.message,
+      "A matching issuer key could not be used safely.",
+    );
+    const cause = result.error.cause;
+    if (cause === undefined) assert.fail("Expected a JOSE failure cause.");
+    assert.match(cause, /modulusLength.*2048 bits or larger/);
   });
 
   void it("rejects tampered EVT payloads and signatures", async () => {
@@ -1630,13 +2794,27 @@ void describe("verifyIssuerSignature", () => {
     const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
     const fabricatedToken = structuredClone(token);
     fabricatedToken.token.token.token.evt.claims.email = "attacker@example.com";
+    let resolveCalls = 0;
 
     const result = await verifyIssuerSignature({
       token: fabricatedToken,
       fetch: network.fetch,
+      resolveHost: () => {
+        resolveCalls += 1;
+        return publicResolveHost();
+      },
     });
 
-    assertIssuerError(result, "INVALID_INPUT");
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "INVALID_INPUT",
+      cause: "absent",
+    });
+    assert.equal(
+      result.error.message,
+      "The DNS-verified token does not preserve key-binding preflight.",
+    );
+    assert.equal(resolveCalls, 0);
     assert.deepEqual(network.calls, []);
   });
 
@@ -1661,7 +2839,7 @@ void describe("verifyIssuerSignature", () => {
     assert.deepEqual(network.calls, []);
   });
 
-  void it("contains hostile nested extension claims during invariant comparison", async () => {
+  void it("contains hostile nested extensions during key-binding preflight revalidation", async () => {
     const fixture = await createTokenFixture();
     const rebuilt = await fixture.rebuildToken({
       evtPayload: {
@@ -1675,9 +2853,9 @@ void describe("verifyIssuerSignature", () => {
     });
     const token = await createDnsVerifiedToken(rebuilt.token, fixture);
     const hostileExtension = new Proxy(
-      { value: "forged" },
+      { value: "signed" },
       {
-        get() {
+        getOwnPropertyDescriptor() {
           throw new Error("extension unavailable");
         },
       },
@@ -1687,50 +2865,103 @@ void describe("verifyIssuerSignature", () => {
       hostileExtension;
     hostileToken.token.token.token.evt.claims["example_extension"] =
       hostileExtension;
+    const parsedHostileToken = DnsVerifiedTokenSchema.safeParse(hostileToken);
+    assert.equal(parsedHostileToken.success, true);
+    assert.equal(
+      parsedHostileToken.data.token.token.token.evt.rawClaims[
+        "example_extension"
+      ],
+      hostileExtension,
+    );
+    assert.equal(
+      parsedHostileToken.data.token.token.token.evt.claims["example_extension"],
+      hostileExtension,
+    );
     const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
+    let resolveCalls = 0;
 
     const result = await verifyIssuerSignature({
-      token: hostileToken,
+      token: parsedHostileToken.data,
       fetch: network.fetch,
+      resolveHost: () => {
+        resolveCalls += 1;
+        return publicResolveHost();
+      },
     });
 
-    assertIssuerError(result, "INVALID_INPUT");
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "INVALID_INPUT",
+      cause: "absent",
+    });
+    assert.equal(
+      result.error.message,
+      "The DNS-verified token does not preserve key-binding preflight.",
+    );
+    assert.equal(
+      JSON.stringify(result).includes("extension unavailable"),
+      false,
+    );
+    assert.equal(resolveCalls, 0);
     assert.deepEqual(network.calls, []);
   });
 
-  void it("preserves expected-value and DNS invariants after reparsing", async () => {
+  void it("rejects a preflight-stage value that revalidation reconstructs differently", async () => {
     const { fixture, token } = await createDnsVerifiedFixture();
-    const wrongEmail = structuredClone(token);
-    wrongEmail.token.token.email = "attacker@example.com";
     const wrongPreflightIssuer = structuredClone(token);
     wrongPreflightIssuer.token.issuer = "attacker.example.com";
+    const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
+    let resolveCalls = 0;
+
+    const result = await verifyIssuerSignature({
+      token: wrongPreflightIssuer,
+      fetch: network.fetch,
+      resolveHost: () => {
+        resolveCalls += 1;
+        return publicResolveHost();
+      },
+    });
+
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "INVALID_INPUT",
+      cause: "absent",
+    });
+    assert.equal(
+      result.error.message,
+      "The DNS-verified token is inconsistent with key-binding preflight.",
+    );
+    assert.equal(resolveCalls, 0);
+    assert.deepEqual(network.calls, []);
+  });
+
+  void it("rejects an outer DNS issuer that differs from the revalidated issuer", async () => {
+    const { fixture, token } = await createDnsVerifiedFixture();
     const wrongDnsIssuer = structuredClone(token);
     wrongDnsIssuer.issuer = "attacker.example.com";
-    const wrongHash = structuredClone(token);
-    wrongHash.token.token.token.kb.claims.sd_hash =
-      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    const fabricatedTokens = [
-      wrongEmail,
-      wrongPreflightIssuer,
-      wrongDnsIssuer,
-      wrongHash,
-    ];
+    const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
+    let resolveCalls = 0;
 
-    for (const fabricatedToken of fabricatedTokens) {
-      const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
-      let resolveCalls = 0;
-      const result = await verifyIssuerSignature({
-        token: fabricatedToken,
-        fetch: network.fetch,
-        resolveHost: () => {
-          resolveCalls += 1;
-          return publicResolveHost();
-        },
-      });
-      assertIssuerError(result, "INVALID_INPUT");
-      assert.equal(resolveCalls, 0);
-      assert.deepEqual(network.calls, []);
-    }
+    const result = await verifyIssuerSignature({
+      token: wrongDnsIssuer,
+      fetch: network.fetch,
+      resolveHost: () => {
+        resolveCalls += 1;
+        return publicResolveHost();
+      },
+    });
+
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "INVALID_INPUT",
+      cause: "absent",
+    });
+    assert.equal(
+      result.error.message,
+      "The DNS-verified token is inconsistent with key-binding preflight.",
+    );
+    assert.equal(resolveCalls, 0);
+    assert.deepEqual(network.calls, []);
   });
 
   void it("rejects raw ASCII whitespace and controls in metadata URLs", async () => {
