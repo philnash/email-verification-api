@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import crypto, { createHash } from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
 import { describe, it } from "node:test";
 import { generateKeyPair } from "jose";
 import { parseToken } from "../src/parse-token.js";
@@ -368,6 +369,27 @@ void describe("preflightKeyBinding", () => {
       const result = await preflightKeyBinding({ token: expected });
 
       assertVerificationError(result, "KB_SIGNATURE_INVALID", "not compatible");
+    });
+  }
+
+  for (const [method, message] of [
+    ["createHash", "could not be hashed safely"],
+    ["timingSafeEqual", "could not be compared safely"],
+  ] as const) {
+    void it(`rejects the presentation when ${method} throws`, async (t) => {
+      const fixture = await createTokenFixture();
+      const token = await createExpectedValuesToken(fixture.token, fixture);
+      const failure = t.mock.method(crypto, method, () => {
+        throw new Error("crypto operation unavailable");
+      });
+      syncBuiltinESMExports();
+      try {
+        const result = await preflightKeyBinding({ token });
+        assertVerificationError(result, "SD_HASH_MISMATCH", message);
+      } finally {
+        failure.mock.restore();
+        syncBuiltinESMExports();
+      }
     });
   }
 

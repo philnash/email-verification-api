@@ -123,6 +123,24 @@ async function createDnsVerifiedFixture(options: TokenFixtureOptions = {}) {
   return { fixture, token };
 }
 
+async function createExtensionFixture() {
+  const fixture = await createTokenFixture();
+  const rebuilt = await fixture.rebuildToken({
+    evtPayload: {
+      iss: fixture.issuer,
+      iat: fixture.evtIssuedAt,
+      cnf: { jwk: fixture.holderPublicJwk },
+      email: fixture.email,
+      email_verified: true,
+      example_extension: { value: "signed" },
+    },
+  });
+  return {
+    fixture,
+    token: await createDnsVerifiedToken(rebuilt.token, fixture),
+  };
+}
+
 async function createDnsVerifiedToken(
   compactToken: string,
   expected: { email: string; nonce: string; audience: string },
@@ -913,6 +931,48 @@ void describe("verifyIssuerSignature", () => {
       assert.deepEqual(resolveCalls, expectedResolveCalls, stall);
       assert.deepEqual(fetchCalls, expectedFetchCalls, stall);
     }
+  });
+
+  void it("honours cancellation while building the issuer-verified token", async () => {
+    const { fixture, token } = await createDnsVerifiedFixture();
+    const controller = new AbortController();
+    const issuer = token.issuer;
+    const network = createFetchFixture({
+      [metadataUrl]: () => jsonResponse(metadata()),
+      [jwksUrl]: () => {
+        // The next read of the issuer is during output validation.
+        Object.defineProperty(token, "issuer", {
+          get() {
+            controller.abort();
+            return issuer;
+          },
+        });
+        return jsonResponse({ keys: [fixture.issuerPublicJwk] });
+      },
+    });
+
+    const result = await verifyIssuerSignatureWithControl(
+      {
+        token,
+        fetch: network.fetch,
+        resolveHost: publicResolveHost,
+        resolveHostTimeoutMs: null,
+        metadataFetchTimeoutMs: null,
+        jwksFetchTimeoutMs: null,
+      },
+      createRequestControl({ signal: controller.signal, timeoutMs: null }),
+    );
+
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "REQUEST_ABORTED",
+      cause: "absent",
+    });
+    assert.equal(
+      result.error.message,
+      "Issuer verification was aborted by the caller.",
+    );
+    assert.deepEqual(network.calls, [metadataUrl, jwksUrl]);
   });
 
   void it("reports caller cancellation during real EVT signature verification", async () => {
@@ -1982,6 +2042,7 @@ void describe("verifyIssuerSignature", () => {
       const target = new URL(documentUrl(kind));
       const wrongUrls = [
         "not a URL",
+        "https://[",
         `http://${target.host}${target.pathname}`,
         `https://attacker.test${target.pathname}`,
         `https://${target.host}${target.pathname}/different`,
@@ -2778,51 +2839,56 @@ void describe("verifyIssuerSignature", () => {
     );
   });
 
-  void it("never throws for hostile public input and dependency values", async () => {
-    const { token } = await createDnsVerifiedFixture();
-    const hostileInput = new Proxy(
-      {},
-      {
-        get() {
-          throw new Error("input unavailable");
-        },
+  void it("contains a throwing token getter on the public issuer input", async () => {
+    const result = await verifyIssuerSignatureImplementation({
+      get token(): never {
+        throw new Error("input unavailable");
       },
-    );
-    const hostileResponse = new Proxy(
-      {},
-      {
-        get() {
-          throw new Error("response unavailable");
-        },
-      },
-    );
-    const hostileMetadata = new Proxy(
-      {},
-      {
-        get() {
-          throw new Error("metadata unavailable");
-        },
-      },
-    );
+    });
 
-    const results = [
-      await verifyIssuerSignature(hostileInput),
-      await verifyIssuerSignature({ token, fetch: () => hostileResponse }),
-      await verifyIssuerSignature({
-        token,
-        fetch: () =>
-          Promise.resolve({
-            ok: true,
-            status: 200,
-            url: "",
-            redirected: false,
-            json: () => Promise.resolve(hostileMetadata),
-          }),
-      }),
-    ];
-
-    for (const result of results) assert.equal(result.ok, false);
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "INVALID_INPUT",
+      cause: "present",
+    });
+    assert.match(result.error.message, /input could not be read safely/);
   });
+
+  for (const kind of ["metadata", "JWKS"] as const) {
+    void it(`contains unreadable ${kind} fields without exposing their errors`, async () => {
+      const { fixture, token } = await createDnsVerifiedFixture();
+      const document = Object.defineProperty(
+        documentValue(kind, fixture.issuerPublicJwk),
+        kind === "metadata" ? "issuer" : "keys",
+        {
+          get(): never {
+            throw new Error("DO_NOT_EXPOSE");
+          },
+        },
+      );
+      const response = {
+        ok: true,
+        status: 200,
+        url: "",
+        redirected: false,
+        json: () => Promise.resolve(document),
+      };
+      const network = createFetchFixture(
+        documentRoutes(kind, fixture.issuerPublicJwk, response),
+      );
+      const result = await verifyIssuerSignature({
+        token,
+        fetch: network.fetch,
+      });
+
+      assertDocumentError(result, kind, "invalid", /could not be read safely/);
+      assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
+      assert.deepEqual(
+        network.calls,
+        kind === "metadata" ? [metadataUrl] : [metadataUrl, jwksUrl],
+      );
+    });
+  }
 
   void it("rejects caller-supplied parsed claims that differ from the compact EVT", async () => {
     const { fixture, token } = await createDnsVerifiedFixture();
@@ -2875,18 +2941,7 @@ void describe("verifyIssuerSignature", () => {
   });
 
   void it("contains hostile nested extensions during key-binding preflight revalidation", async () => {
-    const fixture = await createTokenFixture();
-    const rebuilt = await fixture.rebuildToken({
-      evtPayload: {
-        iss: fixture.issuer,
-        iat: fixture.evtIssuedAt,
-        cnf: { jwk: fixture.holderPublicJwk },
-        email: fixture.email,
-        email_verified: true,
-        example_extension: { value: "signed" },
-      },
-    });
-    const token = await createDnsVerifiedToken(rebuilt.token, fixture);
+    const { fixture, token } = await createExtensionFixture();
     const hostileExtension = new Proxy(
       { value: "signed" },
       {
@@ -2938,6 +2993,38 @@ void describe("verifyIssuerSignature", () => {
       false,
     );
     assert.equal(resolveCalls, 0);
+    assert.deepEqual(network.calls, []);
+  });
+
+  void it("contains an extension that becomes unreadable after preflight", async () => {
+    const { fixture, token } = await createExtensionFixture();
+    // Keep the extension readable for the entire synchronous preflight
+    // comparison, then revoke it before the issuer stage compares it again.
+    const extension = Proxy.revocable(
+      { value: "signed" },
+      {
+        ownKeys(target) {
+          queueMicrotask(extension.revoke);
+          return Reflect.ownKeys(target);
+        },
+      },
+    );
+    token.token.token.token.evt.rawClaims["example_extension"] =
+      extension.proxy;
+    token.token.token.token.evt.claims["example_extension"] = extension.proxy;
+    const network = createFetchFixture(validRoutes(fixture.issuerPublicJwk));
+
+    const result = await verifyIssuerSignature({ token, fetch: network.fetch });
+
+    assertVerificationError(result, {
+      stage: "issuer",
+      code: "INVALID_INPUT",
+      cause: "present",
+    });
+    assert.match(
+      result.error.message,
+      /preflight invariants could not be compared safely/,
+    );
     assert.deepEqual(network.calls, []);
   });
 

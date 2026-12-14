@@ -472,13 +472,23 @@ void describe("verifyEmailToken", () => {
     assert.equal(deferred?.fallbackReached(), false);
   });
 
-  void it("checks the overall deadline after DNS semantic processing", async () => {
+  void it("checks the overall deadline after DNS semantic processing", async (t) => {
     const fixture = await createTokenFixture();
-    const records = Array.from({ length: 300_000 }, () => [
-      "iss=accounts.example.com",
-    ]);
+    const timeoutMs = 1_000;
+    let elapsed = 0;
+    t.mock.method(performance, "now", () => elapsed);
+    const records: string[][] = [];
+    Object.defineProperty(records, 0, {
+      get() {
+        // Expire after parsing the TXT response, before reporting the mismatch.
+        queueMicrotask(() => {
+          elapsed = timeoutMs;
+        });
+        return ["iss=other.example.com"];
+      },
+    });
     const { input, fetchCalls } = validInput(fixture, {
-      timeoutMs: 10,
+      timeoutMs,
       resolveTxt: () => Promise.resolve(records),
     });
 
@@ -572,6 +582,31 @@ void describe("verifyEmailToken", () => {
     assert.deepEqual(fetchCalls, []);
     assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
   });
+
+  for (const stage of ["dns", "issuer"] as const) {
+    void it(`prefers cancellation while reporting a failed ${stage} lookup`, async () => {
+      const controller = new AbortController();
+      const failure = new Error();
+      Object.defineProperty(failure, "message", {
+        get() {
+          controller.abort("DO_NOT_EXPOSE");
+          return "lookup failed";
+        },
+      });
+      const failLookup = () => Promise.reject(failure);
+      const { input, fetchCalls } = validInput(await createTokenFixture(), {
+        signal: controller.signal,
+        ...(stage === "dns"
+          ? { resolveTxt: failLookup }
+          : { resolveHost: failLookup }),
+      });
+
+      const result = await verifyEmailToken(input);
+
+      assertFailure(result, stage, "REQUEST_ABORTED");
+      assert.deepEqual(fetchCalls, []);
+    });
+  }
 
   void it("passes resolveHost failures through the issuer stage", async () => {
     const fixture = await createTokenFixture();

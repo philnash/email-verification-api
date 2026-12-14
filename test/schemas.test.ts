@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import dns from "node:dns/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { describe, it } from "node:test";
 import {
   DnsVerifiedTokenSchema,
@@ -403,6 +405,30 @@ void describe("runtime schemas", () => {
       ).success,
       false,
     );
+  });
+
+  void it("requests all addresses in resolver order from the default lookup", async (t) => {
+    const addresses = [
+      { address: "2001:4860:4860::8888", family: 6 },
+      { address: "8.8.8.8", family: 4 },
+    ];
+    const lookup = t.mock.method(dns, "lookup", () =>
+      Promise.resolve(addresses),
+    );
+    // The library uses the named ESM export of the built-in module.
+    syncBuiltinESMExports();
+    try {
+      const { resolveHost } =
+        VerifyEmailTokenInputSchema.parse(validVerifyInput());
+      assert.deepEqual(await resolveHost("example.test"), addresses);
+      assert.deepEqual(
+        lookup.mock.calls.map((call) => call.arguments),
+        [["example.test", { all: true, verbatim: true }]],
+      );
+    } finally {
+      lookup.mock.restore();
+      syncBuiltinESMExports();
+    }
   });
 
   void it("contains malformed and hostile default DNS records without applying request limits", () => {
