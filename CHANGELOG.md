@@ -7,11 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
 ### Changed
 
-- Require the metadata `issuer` to exactly match the DNS-delegated HTTPS origin before fetching signing keys.
-- Reordered `verifyEmailToken()` so key-binding signatures, presentation hashes, and issuer safety are checked before any DNS or HTTP request.
-- Replaced the pre-v1 `verifyKeyBinding()` staged API and `KeyBindingVerifiedToken` type with `preflightKeyBinding()` and `KeyBindingPreflightToken`; the main `verifyEmailToken()` API remains unchanged.
+- `verifyEmailToken()` now checks the key-binding signature, presentation hash and issuer safety before any DNS or HTTP request. Its signature and return type are unchanged.
+- **Breaking change for the staged API.** Move key binding from the end of verification to immediately after `validateExpectedValues()`. Call `preflightKeyBinding()` in place of `verifyKeyBinding()` and pass its successful result’s `value` as the `token` input to `verifyDnsDelegation()`. Finish with `verifyIssuerSignature()`.
+- Replaced `KeyBindingVerifiedToken` and `KeyBindingVerifiedTokenSchema` with `KeyBindingPreflightToken` and `KeyBindingPreflightTokenSchema` for the intermediate result. Use `VerifiedEmail` and `VerifiedEmailSchema` for the final email returned by `verifyEmailToken()`.
+- Issuer metadata must now include an `issuer` that exactly matches the DNS-delegated HTTPS origin. A missing or mismatched value returns `METADATA_INVALID` before the verifier requests signing keys.
 
 ## [0.2.0] - 2026-09-07
 
@@ -28,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial release with end-to-end EVT and KB-JWT verification, including expected-value checks, DNS delegation, issuer signatures, and key binding.
 - Added structured verification results, injectable network and clock dependencies, and safeguards for issuer requests.
 
-[Unreleased]: https://github.com/philnash/email-verification-api/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/philnash/email-verification-api/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/philnash/email-verification-api/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/philnash/email-verification-api/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/philnash/email-verification-api/releases/tag/v0.1.0
