@@ -14,5 +14,6 @@
   },
   "tap": {
     "testFiles": [".test-dist/test/*.test.js"]
-  }
+  },
+  "ignorePatterns": [".e2e/**", "coverage/**", "mutation/**", "dist/**"]
 }
