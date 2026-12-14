@@ -3,15 +3,22 @@ import { resolveTxt as defaultResolveTxt } from "node:dns/promises";
 import { describe, it } from "node:test";
 import { generateKeyPair } from "jose";
 import { parseToken } from "../src/parse-token.js";
-import type { Result, VerificationErrorCode } from "../src/result.js";
+import type {
+  Result,
+  VerificationErrorCode,
+  VerificationStage,
+} from "../src/result.js";
 import {
-  IssuerVerifiedTokenSchema,
-  KeyBindingVerifiedTokenSchema,
-  VerifiedEmailSchema,
   VerifyEmailTokenInputSchema,
   type VerifiedEmail,
 } from "../src/schemas.js";
 import { verifyEmailToken } from "../src/verify-token.js";
+import { assertVerificationError } from "./helpers/assert-result.js";
+import {
+  boundedDeferred,
+  withinFixtureWatchdogs,
+  withinWatchdog,
+} from "./helpers/bounded-deferred.js";
 import { createFetchFixture } from "./helpers/network-fixture.js";
 import { createTokenFixture } from "./helpers/token-fixture.js";
 
@@ -59,6 +66,7 @@ function validInput(
 ) {
   const network = createFetchFixture(validRoutes(fixture));
   const dnsCalls: string[] = [];
+  const hostCalls: string[] = [];
   return {
     input: {
       token: fixture.token,
@@ -70,28 +78,45 @@ function validInput(
         dnsCalls.push(hostname);
         return Promise.resolve([["iss=accounts.example.com"]]);
       },
-      resolveHost: publicResolveHost,
+      resolveHost: (hostname: string) => {
+        hostCalls.push(hostname);
+        return publicResolveHost();
+      },
       fetch: network.fetch,
       ...overrides,
     },
     dnsCalls,
+    hostCalls,
     fetchCalls: network.calls,
   };
 }
 
 function assertFailure(
   result: Result<VerifiedEmail>,
-  stage: string,
+  stage: VerificationStage,
   code: VerificationErrorCode,
+  cause: "present" | "absent" = "absent",
 ): void {
-  assert.equal(result.ok, false);
-  assert.equal(result.error.stage, stage);
-  assert.equal(result.error.code, code);
-}
-
-function replaceEvt(token: string, oldEvt: string, newEvt: string): string {
-  assert.equal(token.startsWith(oldEvt), true);
-  return `${newEvt}${token.slice(oldEvt.length)}`;
+  assertVerificationError(
+    result,
+    {
+      stage,
+      code,
+      cause,
+    },
+    `${stage}/${code}`,
+  );
+  const operation = {
+    input: /input|verification/i,
+    parse: /token|disclosure|KB-JWT/i,
+    "expected-values":
+      /expected-values|audience|email|nonce|token|clock|issued/i,
+    "key-binding": /key-binding|signature|claimed EVT issuer|SD hash|sd_hash/i,
+    dns: /TXT|DNS|issuer delegation/i,
+    issuer: /metadata|JWKS|issuer|algorithm/i,
+  }[stage];
+  assert.ok(operation, `Missing operation fragment for ${stage}`);
+  assert.match(result.error.message, operation);
 }
 
 function mutateSignature(compact: string): string {
@@ -116,7 +141,7 @@ void describe("verifyEmailToken", () => {
         const parsed = await parseToken(fixture.token);
         assert.equal(parsed.ok, true);
 
-        const result = await verifyEmailToken(input);
+        const result = await withinWatchdog(verifyEmailToken(input), 1_000);
 
         assert.equal(result.ok, true);
         assert.deepEqual(result.value, {
@@ -218,79 +243,147 @@ void describe("verifyEmailToken", () => {
 
   void it("applies the overall deadline when operation limits are null", async () => {
     const fixture = await createTokenFixture();
+    let deferred: ReturnType<typeof boundedDeferred<string[][]>> | undefined;
+    let markStarted!: () => void;
+    const callbackStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
     const { input, fetchCalls } = validInput(fixture, {
       timeoutMs: 100,
       timeouts: null,
-      resolveTxt: () => new Promise<string[][]>(() => undefined),
+      resolveTxt: () => {
+        markStarted();
+        deferred = boundedDeferred([["iss=accounts.example.com"]], 250);
+        return deferred.promise;
+      },
     });
 
-    const result = await verifyEmailToken(input);
+    let result: Result<VerifiedEmail>;
+    try {
+      const pending = verifyEmailToken(input);
+      result = await withinFixtureWatchdogs(callbackStarted, pending, 1_000);
+    } finally {
+      deferred?.cleanup();
+    }
 
     assertFailure(result, "dns", "REQUEST_TIMEOUT");
     assert.deepEqual(fetchCalls, []);
+    assert.equal(deferred?.fallbackReached(), false);
   });
 
   void it("applies every nested timeout to its named external operation", async () => {
     const fixture = await createTokenFixture();
+    interface FixtureDeferred {
+      cleanup(): void;
+      fallbackReached(): boolean;
+    }
+    interface DeferredRegistry {
+      create<T>(fallback: T): Promise<T>;
+    }
     const cases: readonly [
       string,
-      Record<string, unknown>,
+      (
+        markStarted: () => void,
+        deferredRegistry: DeferredRegistry,
+      ) => {
+        overrides: Record<string, unknown>;
+      },
       "dns" | "issuer",
       readonly string[],
     ][] = [
       [
         "resolveTxtMs",
-        {
-          resolveTxt: () => new Promise<string[][]>(() => undefined),
-          timeouts: { resolveTxtMs: 1 },
+        (markStarted, deferredRegistry) => {
+          return {
+            overrides: {
+              resolveTxt: () => {
+                markStarted();
+                return deferredRegistry.create([["iss=accounts.example.com"]]);
+              },
+              timeouts: { resolveTxtMs: 1 },
+            },
+          };
         },
         "dns",
         [],
       ],
       [
         "resolveHostMs",
-        {
-          resolveHost: () =>
-            new Promise<readonly { address: string; family: 4 | 6 }[]>(
-              () => undefined,
-            ),
-          timeouts: { resolveHostMs: 1 },
+        (markStarted, deferredRegistry) => {
+          return {
+            overrides: {
+              resolveHost: () => {
+                markStarted();
+                return deferredRegistry.create([
+                  { address: "8.8.8.8", family: 4 },
+                ] as const);
+              },
+              timeouts: { resolveHostMs: 1 },
+            },
+          };
         },
         "issuer",
         [],
       ],
       [
         "metadataFetchMs",
-        {
-          fetch: () => new Promise<Response>(() => undefined),
-          timeouts: { metadataFetchMs: 1 },
+        (markStarted, deferredRegistry) => {
+          return {
+            overrides: {
+              fetch: () => {
+                markStarted();
+                return deferredRegistry.create(jsonResponse(metadata()));
+              },
+              timeouts: { metadataFetchMs: 1 },
+            },
+          };
         },
         "issuer",
         [metadataUrl],
       ],
       [
         "jwksFetchMs",
-        {
-          fetch: (input: string | URL | Request) => {
-            const url =
-              typeof input === "string"
-                ? input
-                : input instanceof URL
-                  ? input.href
-                  : input.url;
-            return url === metadataUrl
-              ? Promise.resolve(jsonResponse(metadata()))
-              : new Promise<Response>(() => undefined);
-          },
-          timeouts: { jwksFetchMs: 1 },
+        (markStarted, deferredRegistry) => {
+          return {
+            overrides: {
+              fetch: (input: string | URL | Request) => {
+                const url =
+                  typeof input === "string"
+                    ? input
+                    : input instanceof URL
+                      ? input.href
+                      : input.url;
+                if (url === metadataUrl)
+                  return Promise.resolve(jsonResponse(metadata()));
+                markStarted();
+                return deferredRegistry.create(
+                  jsonResponse({ keys: [fixture.issuerPublicJwk] }),
+                );
+              },
+              timeouts: { jwksFetchMs: 1 },
+            },
+          };
         },
         "issuer",
         [metadataUrl, jwksUrl],
       ],
     ];
 
-    for (const [name, overrides, stage, expectedFetchCalls] of cases) {
+    for (const [name, makeFixture, stage, expectedFetchCalls] of cases) {
       const fetchCalls: string[] = [];
+      let markStarted!: () => void;
+      const callbackStarted = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      const deferreds: FixtureDeferred[] = [];
+      const deferredRegistry: DeferredRegistry = {
+        create<T>(fallback: T): Promise<T> {
+          const deferred = boundedDeferred(fallback, 250);
+          deferreds.push(deferred);
+          return deferred.promise;
+        },
+      };
+      const { overrides } = makeFixture(markStarted, deferredRegistry);
       const overrideFetch = overrides["fetch"];
       const typedFetch = overrideFetch as (
         request: string | URL | Request,
@@ -314,10 +407,22 @@ void describe("verifyEmailToken", () => {
           : {}),
       });
 
-      const result = await verifyEmailToken(input);
+      let result: Result<VerifiedEmail>;
+      try {
+        const pending = verifyEmailToken(input);
+        result = await withinFixtureWatchdogs(callbackStarted, pending, 1_000);
+      } finally {
+        for (const deferred of deferreds) deferred.cleanup();
+      }
 
       assertFailure(result, stage, "REQUEST_TIMEOUT");
       assert.deepEqual(fetchCalls, expectedFetchCalls, name);
+      assert.equal(deferreds.length, 1, name);
+      assert.equal(
+        deferreds.every((deferred) => !deferred.fallbackReached()),
+        true,
+        name,
+      );
     }
   });
 
@@ -338,19 +443,33 @@ void describe("verifyEmailToken", () => {
   void it("cancels during DNS and does not expose the abort reason or continue", async () => {
     const fixture = await createTokenFixture();
     const controller = new AbortController();
+    let deferred: ReturnType<typeof boundedDeferred<string[][]>> | undefined;
+    let markStarted!: () => void;
+    const callbackStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
     const { input, fetchCalls } = validInput(fixture, {
       signal: controller.signal,
       resolveTxt: () => {
+        markStarted();
+        deferred = boundedDeferred([["iss=accounts.example.com"]], 250);
         controller.abort("DO_NOT_EXPOSE");
-        return new Promise<string[][]>(() => undefined);
+        return deferred.promise;
       },
     });
 
-    const result = await verifyEmailToken(input);
+    let result: Result<VerifiedEmail>;
+    try {
+      const pending = verifyEmailToken(input);
+      result = await withinFixtureWatchdogs(callbackStarted, pending, 1_000);
+    } finally {
+      deferred?.cleanup();
+    }
 
     assertFailure(result, "dns", "REQUEST_ABORTED");
     assert.deepEqual(fetchCalls, []);
     assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
+    assert.equal(deferred?.fallbackReached(), false);
   });
 
   void it("checks the overall deadline after DNS semantic processing", async () => {
@@ -363,7 +482,7 @@ void describe("verifyEmailToken", () => {
       resolveTxt: () => Promise.resolve(records),
     });
 
-    const result = await verifyEmailToken(input);
+    const result = await withinWatchdog(verifyEmailToken(input), 1_000);
 
     assertFailure(result, "dns", "REQUEST_TIMEOUT");
     assert.deepEqual(fetchCalls, []);
@@ -392,33 +511,6 @@ void describe("verifyEmailToken", () => {
     assertFailure(result, "dns", "REQUEST_ABORTED");
     assert.deepEqual(fetchCalls, []);
     assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
-  });
-
-  void it("checks cancellation after issuer verification before key binding", async () => {
-    const fixture = await createTokenFixture();
-    const controller = new AbortController();
-    const originalSafeParse = IssuerVerifiedTokenSchema.safeParse.bind(
-      IssuerVerifiedTokenSchema,
-    );
-    IssuerVerifiedTokenSchema.safeParse = (value: unknown) => {
-      const parsed = originalSafeParse(value);
-      queueMicrotask(() => {
-        controller.abort("DO_NOT_EXPOSE");
-      });
-      return parsed;
-    };
-
-    try {
-      const result = await verifyEmailToken({
-        ...validInput(fixture).input,
-        signal: controller.signal,
-      });
-
-      assertFailure(result, "issuer", "REQUEST_ABORTED");
-      assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
-    } finally {
-      IssuerVerifiedTokenSchema.safeParse = originalSafeParse;
-    }
   });
 
   void it("checks cancellation after token parsing before starting DNS", async () => {
@@ -456,56 +548,29 @@ void describe("verifyEmailToken", () => {
     assert.deepEqual(fetchCalls, []);
   });
 
-  void it("checks cancellation after asynchronous key-binding work", async () => {
+  void it("observes queued cancellation before key-binding preflight", async () => {
     const fixture = await createTokenFixture();
     const controller = new AbortController();
-    const originalSafeParse = KeyBindingVerifiedTokenSchema.safeParse.bind(
-      KeyBindingVerifiedTokenSchema,
-    );
-    KeyBindingVerifiedTokenSchema.safeParse = (value: unknown) => {
-      const parsed = originalSafeParse(value);
-      controller.abort("DO_NOT_EXPOSE");
-      return parsed;
-    };
+    let nowCalls = 0;
+    const { input, dnsCalls, hostCalls, fetchCalls } = validInput(fixture, {
+      signal: controller.signal,
+      now: () => {
+        nowCalls += 1;
+        queueMicrotask(() => {
+          controller.abort("DO_NOT_EXPOSE");
+        });
+        return nowEpochSeconds * 1_000;
+      },
+    });
 
-    try {
-      const result = await verifyEmailToken({
-        ...validInput(fixture).input,
-        signal: controller.signal,
-      });
+    const result = await withinWatchdog(verifyEmailToken(input), 1_000);
 
-      assertFailure(result, "key-binding", "REQUEST_ABORTED");
-      assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
-    } finally {
-      KeyBindingVerifiedTokenSchema.safeParse = originalSafeParse;
-    }
-  });
-
-  void it("performs a final interruption checkpoint before success", async () => {
-    const fixture = await createTokenFixture();
-    const controller = new AbortController();
-    const originalSafeParse =
-      VerifiedEmailSchema.safeParse.bind(VerifiedEmailSchema);
-    let parseCalls = 0;
-    VerifiedEmailSchema.safeParse = (value: unknown) => {
-      parseCalls += 1;
-      const parsed = originalSafeParse(value);
-      if (parseCalls === 2) controller.abort("DO_NOT_EXPOSE");
-      return parsed;
-    };
-
-    try {
-      const result = await verifyEmailToken({
-        ...validInput(fixture).input,
-        signal: controller.signal,
-      });
-
-      assertFailure(result, "key-binding", "REQUEST_ABORTED");
-      assert.equal(parseCalls, 2);
-      assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
-    } finally {
-      VerifiedEmailSchema.safeParse = originalSafeParse;
-    }
+    assert.equal(nowCalls, 1);
+    assertFailure(result, "key-binding", "REQUEST_ABORTED");
+    assert.deepEqual(dnsCalls, []);
+    assert.deepEqual(hostCalls, []);
+    assert.deepEqual(fetchCalls, []);
+    assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
   });
 
   void it("passes resolveHost failures through the issuer stage", async () => {
@@ -520,7 +585,7 @@ void describe("verifyEmailToken", () => {
 
     const result = await verifyEmailToken(input);
 
-    assertFailure(result, "issuer", "METADATA_FETCH_FAILED");
+    assertFailure(result, "issuer", "METADATA_FETCH_FAILED", "present");
     assert.equal(resolveCalls, 1);
     assert.deepEqual(fetchCalls, []);
   });
@@ -538,8 +603,61 @@ void describe("verifyEmailToken", () => {
     for (const input of [undefined, null, {}, hostile]) {
       // @ts-expect-error Exercise the runtime boundary with invalid JS input.
       const result = await verifyEmailToken(input);
-      assertFailure(result, "input", "INVALID_INPUT");
+      assertFailure(result, "input", "INVALID_INPUT", "present");
     }
+  });
+
+  void it("contains throwing public getters and omits an undefined cause", async () => {
+    const undefinedCause: unknown = undefined;
+    const cases: readonly [unknown, string, string | undefined][] = [
+      [
+        new Proxy(
+          {},
+          {
+            get() {
+              throw new Error("getter exploded");
+            },
+          },
+        ),
+        "Email token verification could not complete safely.",
+        "getter exploded",
+      ],
+      [
+        new Proxy(
+          {},
+          {
+            get() {
+              throw undefinedCause;
+            },
+          },
+        ),
+        "Email token verification could not complete safely.",
+        undefined,
+      ],
+    ];
+
+    for (const [input, message, cause] of cases) {
+      // @ts-expect-error Exercise the hostile JavaScript input boundary.
+      const result = await verifyEmailToken(input);
+      assertVerificationError(result, {
+        stage: "input",
+        code: "INVALID_INPUT",
+        ...(cause === undefined
+          ? { cause: "absent" as const }
+          : { cause: "present" as const }),
+      });
+      assert.equal(result.error.message, message);
+      if (cause !== undefined) assert.equal(result.error.cause, cause);
+    }
+
+    // @ts-expect-error Exercise ordinary schema rejection for incomplete input.
+    const schemaFailure = await verifyEmailToken({});
+    assertVerificationError(schemaFailure, {
+      stage: "input",
+      code: "INVALID_INPUT",
+      cause: "present",
+    });
+    assert.match(schemaFailure.error.message, /input is invalid/i);
   });
 
   void it("rejects raw ASCII whitespace and controls in the caller audience before dependencies run", async () => {
@@ -592,7 +710,7 @@ void describe("verifyEmailToken", () => {
     });
     const cases: readonly [
       Record<string, unknown>,
-      string,
+      VerificationStage,
       VerificationErrorCode,
     ][] = [
       [
@@ -645,6 +763,7 @@ void describe("verifyEmailToken", () => {
 
     for (const [input, stage, code] of cases) {
       let dnsCalls = 0;
+      let hostCalls = 0;
       let fetchCalls = 0;
       // @ts-expect-error Exercise staged runtime failures from a dynamic input.
       const result = await verifyEmailToken({
@@ -653,13 +772,26 @@ void describe("verifyEmailToken", () => {
           dnsCalls += 1;
           throw new Error("DNS must not run");
         },
+        resolveHost: () => {
+          hostCalls += 1;
+          throw new Error("hostname resolution must not run");
+        },
         fetch: () => {
           fetchCalls += 1;
           throw new Error("Fetch must not run");
         },
       });
-      assertFailure(result, stage, code);
+      assertFailure(
+        result,
+        stage,
+        code,
+        (stage === "expected-values" && code === "INVALID_INPUT") ||
+          (stage === "parse" && code === "DISCLOSURE_INVALID")
+          ? "present"
+          : "absent",
+      );
       assert.equal(dnsCalls, 0);
+      assert.equal(hostCalls, 0);
       assert.equal(fetchCalls, 0);
     }
   });
@@ -682,31 +814,46 @@ void describe("verifyEmailToken", () => {
       ];
 
     for (const [resolveTxt, code] of cases) {
+      const dnsCalls: string[] = [];
+      const hostCalls: string[] = [];
       let fetchCalls = 0;
       const result = await verifyEmailToken({
         ...validInput(fixture).input,
-        resolveTxt,
+        resolveTxt: (hostname: string) => {
+          dnsCalls.push(hostname);
+          return resolveTxt();
+        },
+        resolveHost: (hostname: string) => {
+          hostCalls.push(hostname);
+          return publicResolveHost();
+        },
         fetch: () => {
           fetchCalls += 1;
           throw new Error("Fetch must not run");
         },
       });
-      assertFailure(result, "dns", code);
+      assertFailure(
+        result,
+        "dns",
+        code,
+        code === "DNS_LOOKUP_FAILED" ? "present" : "absent",
+      );
+      assert.deepEqual(dnsCalls, ["_email-verification.example.com"]);
+      assert.deepEqual(hostCalls, []);
       assert.equal(fetchCalls, 0);
     }
   });
 
   void it("propagates every issuer error code with ordered, bounded Fetch calls", async () => {
     const fixture = await createTokenFixture();
-    const invalidEvt = replaceEvt(
-      fixture.token,
-      fixture.evt,
-      mutateSignature(fixture.evt),
-    );
+    const invalidEvt = await fixture.rebuildToken({
+      evtCompact: mutateSignature(fixture.evt),
+    });
     const cases: readonly [
       string,
       Record<string, Response | (() => Response | Promise<Response>)>,
       VerificationErrorCode,
+      readonly string[],
       readonly string[],
     ][] = [
       [
@@ -714,12 +861,24 @@ void describe("verifyEmailToken", () => {
         { [metadataUrl]: () => new Response("DO_NOT_LEAK", { status: 503 }) },
         "METADATA_FETCH_FAILED",
         [metadataUrl],
+        ["accounts.example.com"],
+      ],
+      [
+        fixture.token,
+        {
+          [metadataUrl]: () =>
+            jsonResponse(metadata({ issuer: "https://other.example.com" })),
+        },
+        "METADATA_INVALID",
+        [metadataUrl],
+        ["accounts.example.com"],
       ],
       [
         fixture.token,
         { [metadataUrl]: () => jsonResponse({}) },
         "METADATA_INVALID",
         [metadataUrl],
+        ["accounts.example.com"],
       ],
       [
         fixture.token,
@@ -729,6 +888,7 @@ void describe("verifyEmailToken", () => {
         },
         "JWKS_FETCH_FAILED",
         [metadataUrl, jwksUrl],
+        ["accounts.example.com", "keys.accounts.example.com"],
       ],
       [
         fixture.token,
@@ -738,6 +898,7 @@ void describe("verifyEmailToken", () => {
         },
         "JWKS_INVALID",
         [metadataUrl, jwksUrl],
+        ["accounts.example.com", "keys.accounts.example.com"],
       ],
       [
         fixture.token,
@@ -747,23 +908,43 @@ void describe("verifyEmailToken", () => {
         },
         "ALGORITHM_UNSUPPORTED",
         [metadataUrl],
+        ["accounts.example.com"],
       ],
       [
-        invalidEvt,
+        invalidEvt.token,
         validRoutes(fixture),
         "EVT_SIGNATURE_INVALID",
         [metadataUrl, jwksUrl],
+        ["accounts.example.com", "keys.accounts.example.com"],
       ],
     ];
 
-    for (const [token, routes, code, expectedCalls] of cases) {
+    for (const [
+      token,
+      routes,
+      code,
+      expectedCalls,
+      expectedHostCalls,
+    ] of cases) {
       const network = createFetchFixture(routes);
+      const dnsCalls: string[] = [];
+      const hostCalls: string[] = [];
       const result = await verifyEmailToken({
         ...validInput(fixture).input,
         token,
+        resolveTxt: (hostname) => {
+          dnsCalls.push(hostname);
+          return Promise.resolve([["iss=accounts.example.com"]]);
+        },
+        resolveHost: (hostname) => {
+          hostCalls.push(hostname);
+          return publicResolveHost();
+        },
         fetch: network.fetch,
       });
       assertFailure(result, "issuer", code);
+      assert.deepEqual(dnsCalls, ["_email-verification.example.com"]);
+      assert.deepEqual(hostCalls, expectedHostCalls);
       assert.deepEqual(network.calls, expectedCalls);
       assert.equal(JSON.stringify(result).includes("DO_NOT_LEAK"), false);
     }
@@ -776,10 +957,10 @@ void describe("verifyEmailToken", () => {
       fetch: () => Promise.reject(new Error("offline")),
     });
 
-    assertFailure(result, "issuer", "METADATA_FETCH_FAILED");
+    assertFailure(result, "issuer", "METADATA_FETCH_FAILED", "present");
   });
 
-  void it("propagates both key-binding errors only after DNS and issuer verification", async () => {
+  void it("rejects every key-binding failure before network access", async () => {
     const fixture = await createTokenFixture();
     const unrelatedHolder = await generateKeyPair("Ed25519");
     const badSignature = await fixture.rebuildToken({
@@ -789,16 +970,62 @@ void describe("verifyEmailToken", () => {
       sdHashPresentation: "different-presentation~",
     });
 
-    for (const [token, code] of [
-      [badSignature.token, "KB_SIGNATURE_INVALID"],
-      [badHash.token, "SD_HASH_MISMATCH"],
+    for (const [token, code, cause] of [
+      [badSignature.token, "KB_SIGNATURE_INVALID", "present"],
+      [badHash.token, "SD_HASH_MISMATCH", "absent"],
     ] as const) {
-      const { input, dnsCalls, fetchCalls } = validInput(fixture, { token });
+      const { input, dnsCalls, hostCalls, fetchCalls } = validInput(fixture, {
+        token,
+      });
       const result = await verifyEmailToken(input);
 
-      assertFailure(result, "key-binding", code);
-      assert.deepEqual(dnsCalls, ["_email-verification.example.com"]);
-      assert.deepEqual(fetchCalls, [metadataUrl, jwksUrl]);
+      assertFailure(result, "key-binding", code, cause);
+      assert.deepEqual(dnsCalls, []);
+      assert.deepEqual(hostCalls, []);
+      assert.deepEqual(fetchCalls, []);
     }
   });
+
+  void it("returns a key-binding failure before throwing network dependencies run", async () => {
+    const fixture = await createTokenFixture();
+    const unrelatedHolder = await generateKeyPair("Ed25519");
+    const badSignature = await fixture.rebuildToken({
+      kbSigningKey: unrelatedHolder.privateKey,
+    });
+    let dependencyCalls = 0;
+
+    const result = await verifyEmailToken({
+      ...validInput(fixture).input,
+      token: badSignature.token,
+      resolveTxt: () => {
+        dependencyCalls += 1;
+        throw new Error("DNS must not run");
+      },
+      resolveHost: () => {
+        dependencyCalls += 1;
+        throw new Error("hostname resolution must not run");
+      },
+      fetch: () => {
+        dependencyCalls += 1;
+        throw new Error("Fetch must not run");
+      },
+    });
+
+    assertFailure(result, "key-binding", "KB_SIGNATURE_INVALID", "present");
+    assert.equal(dependencyCalls, 0);
+  });
+
+  for (const issuer of ["https://accounts.example.com/path", "localhost"]) {
+    void it(`rejects the issuer ${issuer} before network access`, async () => {
+      const fixture = await createTokenFixture({ issuer });
+      const { input, dnsCalls, hostCalls, fetchCalls } = validInput(fixture);
+
+      const result = await verifyEmailToken(input);
+
+      assertFailure(result, "key-binding", "INVALID_INPUT");
+      assert.deepEqual(dnsCalls, []);
+      assert.deepEqual(hostCalls, []);
+      assert.deepEqual(fetchCalls, []);
+    });
+  }
 });

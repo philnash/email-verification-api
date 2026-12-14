@@ -4,7 +4,14 @@ import tseslint from "typescript-eslint";
 
 export default defineConfig(
   {
-    ignores: ["dist/", ".test-dist/", ".e2e/", "node_modules/", "example/"],
+    ignores: [
+      "dist/",
+      ".test-dist/",
+      ".e2e/",
+      ".stryker-tmp/",
+      "node_modules/",
+      "example/",
+    ],
   },
   eslint.configs.recommended,
   tseslint.configs.strictTypeChecked,

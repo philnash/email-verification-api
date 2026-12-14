@@ -238,13 +238,19 @@ export const ExpectedValuesValidatedTokenSchema = z.object({
   nowEpochSeconds: epochSeconds,
 });
 
-export const DnsVerifiedTokenSchema = z.object({
+export const KeyBindingPreflightTokenSchema = z.object({
   token: ExpectedValuesValidatedTokenSchema,
   issuer: nonempty,
 });
 
+export const DnsVerifiedTokenSchema = z.object({
+  token: KeyBindingPreflightTokenSchema,
+  issuer: nonempty,
+});
+
 export const IssuerMetadataSchema = z.looseObject({
-  issuer: z.url(),
+  // Preserve the exact string for comparison with the discovery origin.
+  issuer: nonempty,
   issuance_endpoint: z.url(),
   jwks_uri: z.url(),
   signing_alg_values_supported: z
@@ -262,7 +268,7 @@ export const IssuerVerifiedTokenSchema = z.object({
   metadata: IssuerMetadataSchema,
 });
 
-export const KeyBindingVerifiedTokenSchema = z.object({
+export const VerifiedEmailSchema = z.object({
   email: z.email(),
   issuer: nonempty,
   audience: z.url(),
@@ -297,8 +303,6 @@ export const VerifyEmailTokenInputSchema = z.object({
     .transform(normalizeExternalRequestTimeouts),
 });
 
-export const VerifiedEmailSchema = KeyBindingVerifiedTokenSchema;
-
 export type PublicJwk = z.infer<typeof PublicJwkSchema>;
 export type EvtHeader = z.infer<typeof EvtHeaderSchema>;
 export type EvtRawClaims = z.infer<typeof EvtRawClaimsSchema>;
@@ -309,12 +313,12 @@ export type ParsedToken = z.infer<typeof ParsedTokenSchema>;
 export type ExpectedValuesValidatedToken = z.infer<
   typeof ExpectedValuesValidatedTokenSchema
 >;
+export type KeyBindingPreflightToken = z.infer<
+  typeof KeyBindingPreflightTokenSchema
+>;
 export type DnsVerifiedToken = z.infer<typeof DnsVerifiedTokenSchema>;
 export type IssuerMetadata = z.infer<typeof IssuerMetadataSchema>;
 export type JsonWebKeySet = z.infer<typeof JsonWebKeySetSchema>;
 export type IssuerVerifiedToken = z.infer<typeof IssuerVerifiedTokenSchema>;
-export type KeyBindingVerifiedToken = z.infer<
-  typeof KeyBindingVerifiedTokenSchema
->;
 export type VerifyEmailTokenInput = z.input<typeof VerifyEmailTokenInputSchema>;
 export type VerifiedEmail = z.infer<typeof VerifiedEmailSchema>;

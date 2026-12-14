@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
+import { Disclosure } from "@sd-jwt/core";
 import { parseToken } from "../src/parse-token.js";
 import { createTokenFixture } from "./helpers/token-fixture.js";
 
@@ -23,7 +24,10 @@ void describe("parseToken", () => {
 
     assert.equal(result.ok, true);
     assert.equal(result.value.evt.claims.email, "user@example.com");
-    assert.equal(result.value.disclosures.length, 1);
+    assert.deepEqual(result.value.disclosures, [
+      fixture.presentation.split("~")[1],
+    ]);
+    assert.equal(result.value.presentation, fixture.presentation);
   });
 
   void it("parses an EVT without kid", async () => {
@@ -33,6 +37,200 @@ void describe("parseToken", () => {
 
     assert.equal(result.ok, true);
     assert.equal(result.value.evt.header.kid, undefined);
+  });
+
+  void it("reports invalid input before compact presentation parsing", async () => {
+    for (const input of [{ token: "not-a-string" }, ""]) {
+      assertParseError(await parseToken(input), "TOKEN_MALFORMED", {
+        message: "The token must be a non-empty string.",
+        cause: "present",
+      });
+    }
+  });
+
+  void it("reports compact presentation errors before JWT decoding", async () => {
+    const fixture = await createTokenFixture();
+    const cases: readonly { token: string; message: string }[] = [
+      {
+        token: fixture.evt,
+        message: "The token must include a KB-JWT.",
+      },
+      {
+        token: `${fixture.evt}~`,
+        message: "The token must include a KB-JWT.",
+      },
+      {
+        token: `${fixture.evt}~~${fixture.kb}`,
+        message: "The token contains an empty disclosure.",
+      },
+      {
+        token: mutateEvt(fixture, (jwt) => replacePart(jwt, 0, "%")),
+        message: "The EVT and KB-JWT must be compact JWTs.",
+      },
+      {
+        token: mutateKb(fixture, (jwt) => replacePart(jwt, 2, "%")),
+        message: "The EVT and KB-JWT must be compact JWTs.",
+      },
+      {
+        token: mutateEvt(fixture, (jwt) => `${jwt}.ZXh0cmE`),
+        message: "The EVT and KB-JWT must be compact JWTs.",
+      },
+      {
+        token: mutateKb(fixture, (jwt) => `${jwt}.ZXh0cmE`),
+        message: "The EVT and KB-JWT must be compact JWTs.",
+      },
+    ];
+
+    for (const testCase of cases) {
+      assertParseError(await parseToken(testCase.token), "TOKEN_MALFORMED", {
+        message: testCase.message,
+        cause: "absent",
+      });
+    }
+  });
+
+  void it("distinguishes JWT decoding from reconstructed-claim rejection", async () => {
+    const directFixture = await createTokenFixture();
+    const invalidJwt = mutateEvt(directFixture, (jwt) =>
+      replacePart(jwt, 1, Buffer.from("not json").toString("base64url")),
+    );
+    assertParseError(await parseToken(invalidJwt), "TOKEN_MALFORMED", {
+      message: "The token is malformed.",
+      cause: "present",
+    });
+
+    const selectiveFixture = await createTokenFixture({ discloseEmail: true });
+    const missingDisclosure = `${selectiveFixture.evt}~${selectiveFixture.kb}`;
+    assertParseError(await parseToken(missingDisclosure), "TOKEN_MALFORMED", {
+      message:
+        "The token claims do not match the Email Verification token schema.",
+      cause: "present",
+    });
+  });
+
+  void it("uses sha-256 when a selectively disclosed token omits _sd_alg", async () => {
+    const fixture = await createTokenFixture({ discloseEmail: true });
+    const token = mutateEvtJson(fixture, "payload", (payload) => {
+      delete payload["_sd_alg"];
+    });
+
+    const result = await parseToken(token);
+
+    assert.equal(result.ok, true);
+    assert.equal(result.value.evt.claims.email, fixture.email);
+    assert.equal(
+      result.value.presentation,
+      token.slice(0, token.lastIndexOf("~") + 1),
+    );
+  });
+
+  void it("rejects duplicate supplied disclosures after unpacking", async () => {
+    const fixture = await createTokenFixture({ discloseEmail: true });
+    const disclosure = fixture.presentation.split("~")[1];
+    if (disclosure === undefined) {
+      throw new TypeError("Expected a disclosed email fixture");
+    }
+
+    const result = await parseToken(
+      `${fixture.evt}~${disclosure}~${disclosure}~${fixture.kb}`,
+    );
+
+    assertParseError(result, "DISCLOSURE_INVALID", {
+      message: "The token contains a duplicate disclosure.",
+      cause: "present",
+    });
+  });
+
+  void it("accepts two distinct referenced disclosures", async () => {
+    const fixture = await createTokenFixture({ discloseEmail: true });
+    const emailDisclosure = fixture.presentation.split("~")[1];
+    if (emailDisclosure === undefined) {
+      throw new TypeError("Expected a disclosed email fixture");
+    }
+    const extraDisclosure = new Disclosure([
+      "extra-salt",
+      "given_name",
+      "Extra",
+    ]).encode();
+    const extraDigest = createHash("sha256")
+      .update(extraDisclosure)
+      .digest("base64url");
+    const tokenWithDigest = mutateEvtJson(fixture, "payload", (payload) => {
+      const existingDigest: unknown = Array.isArray(payload["_sd"])
+        ? payload["_sd"][0]
+        : undefined;
+      if (typeof existingDigest !== "string") {
+        throw new TypeError("Expected an email disclosure digest");
+      }
+      payload["_sd"] = [existingDigest, extraDigest];
+    });
+    const token = tokenWithDigest.replace(
+      `~${fixture.kb}`,
+      `~${extraDisclosure}~${fixture.kb}`,
+    );
+
+    const result = await parseToken(token);
+
+    assert.equal(result.ok, true);
+    assert.equal(result.value.evt.claims.email, fixture.email);
+    assert.equal(result.value.evt.claims["given_name"], "Extra");
+    assert.deepEqual(result.value.disclosures, [
+      emailDisclosure,
+      extraDisclosure,
+    ]);
+    assert.equal(
+      result.value.presentation,
+      token.slice(0, token.lastIndexOf("~") + 1),
+    );
+  });
+
+  void it("rejects an extra unreferenced encoded disclosure", async () => {
+    const fixture = await createTokenFixture({ discloseEmail: true });
+    const disclosure = fixture.presentation.split("~")[1];
+    if (disclosure === undefined) {
+      throw new TypeError("Expected a disclosed email fixture");
+    }
+    const extraDisclosure = new Disclosure([
+      "extra-salt",
+      "given_name",
+      "Extra",
+    ]).encode();
+
+    const result = await parseToken(
+      `${fixture.evt}~${disclosure}~${extraDisclosure}~${fixture.kb}`,
+    );
+
+    assertParseError(result, "DISCLOSURE_INVALID", {
+      message: "Unreferenced disclosure(s) detected in SD-JWT",
+      cause: "present",
+    });
+  });
+
+  void it("rejects a direct claim that conflicts with a disclosure", async () => {
+    const fixture = await createTokenFixture({ discloseEmail: true });
+    const token = mutateEvtJson(fixture, "payload", (payload) => {
+      payload["email"] = "other@example.com";
+    });
+
+    const result = await parseToken(token);
+
+    assertParseError(result, "DISCLOSURE_INVALID", {
+      message:
+        'Disclosed claim name "email" conflicts with existing payload key',
+      cause: "present",
+    });
+  });
+
+  void it("reports unsupported disclosure hash algorithms", async () => {
+    const fixture = await createTokenFixture({ discloseEmail: true });
+    const token = mutateEvtJson(fixture, "payload", (payload) => {
+      payload["_sd_alg"] = "unsupported";
+    });
+
+    assertParseError(await parseToken(token), "DISCLOSURE_INVALID", {
+      message: "Invalid _sd_alg: unsupported",
+      cause: "present",
+    });
   });
 
   const malformedCases: readonly {
@@ -306,10 +504,18 @@ async function tokenFixture(options?: { discloseEmail?: boolean }) {
 function assertParseError(
   result: Awaited<ReturnType<typeof parseToken>>,
   code: "TOKEN_MALFORMED" | "DISCLOSURE_INVALID",
+  expected?: {
+    message: string;
+    cause: "present" | "absent";
+  },
 ) {
   assert.equal(result.ok, false);
   assert.equal(result.error.stage, "parse");
   assert.equal(result.error.code, code);
+  if (expected !== undefined) {
+    assert.equal(result.error.message, expected.message);
+    assert.equal("cause" in result.error, expected.cause === "present");
+  }
 }
 
 function mutateEvt(

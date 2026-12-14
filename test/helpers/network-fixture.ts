@@ -10,11 +10,38 @@ export function createResolveTxtFixture(records: string[][]) {
   };
 }
 
-type FetchRoute = Response | (() => Response | Promise<Response>);
+type ResponseFetchRoute =
+  | Response
+  | ((
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => Response | Promise<Response>);
+
+interface FetchFixture<T> {
+  calls: string[];
+  inits: (RequestInit | undefined)[];
+  signals: (AbortSignal | null | undefined)[];
+  fetch: (input: string | URL | Request, init?: RequestInit) => Promise<T>;
+}
+
+type UnknownFetchRoute = (
+  input: string | URL | Request,
+  init?: RequestInit,
+) => unknown;
+
+function isFetchRoute(value: unknown): value is UnknownFetchRoute {
+  return typeof value === "function";
+}
 
 export function createFetchFixture(
-  routes: Readonly<Record<string, FetchRoute>>,
-) {
+  routes: Readonly<Record<string, ResponseFetchRoute>>,
+): FetchFixture<Response>;
+export function createFetchFixture(
+  routes: Readonly<Record<string, unknown>>,
+): FetchFixture<unknown>;
+export function createFetchFixture(
+  routes: Readonly<Record<string, unknown>>,
+): FetchFixture<unknown> {
   const calls: string[] = [];
   const inits: (RequestInit | undefined)[] = [];
   const signals: (AbortSignal | null | undefined)[] = [];
@@ -26,7 +53,7 @@ export function createFetchFixture(
     fetch: async (
       input: string | URL | Request,
       init?: RequestInit,
-    ): Promise<Response> => {
+    ): Promise<unknown> => {
       const url =
         typeof input === "string"
           ? input
@@ -40,7 +67,7 @@ export function createFetchFixture(
       if (route === undefined) {
         return new Response("not found", { status: 404 });
       }
-      return typeof route === "function" ? route() : route;
+      return isFetchRoute(route) ? await route(input, init) : route;
     },
   };
 }

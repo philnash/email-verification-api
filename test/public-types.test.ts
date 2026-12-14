@@ -14,7 +14,7 @@ import {
   JsonWebKeySetSchema,
   KbClaimsSchema,
   KbHeaderSchema,
-  KeyBindingVerifiedTokenSchema,
+  KeyBindingPreflightTokenSchema,
   ParsedTokenSchema,
   PublicJwkSchema,
   ResolvedAddressSchema,
@@ -30,11 +30,11 @@ import {
   isOk,
   ok,
   parseToken,
+  preflightKeyBinding,
   validateExpectedValues,
   verifyDnsDelegation,
   verifyEmailToken,
   verifyIssuerSignature,
-  verifyKeyBinding,
 } from "../src/index.js";
 import type {
   DnsVerifiedToken,
@@ -48,7 +48,7 @@ import type {
   JsonWebKeySet,
   KbClaims,
   KbHeader,
-  KeyBindingVerifiedToken,
+  KeyBindingPreflightToken,
   ParsedToken,
   PublicJwk,
   ResolvedAddress,
@@ -76,7 +76,7 @@ const publicSchemas = [
   JsonWebKeySetSchema,
   KbClaimsSchema,
   KbHeaderSchema,
-  KeyBindingVerifiedTokenSchema,
+  KeyBindingPreflightTokenSchema,
   ParsedTokenSchema,
   PublicJwkSchema,
   ResolvedAddressSchema,
@@ -95,11 +95,11 @@ const publicFunctions = [
   isOk,
   ok,
   parseToken,
+  preflightKeyBinding,
   validateExpectedValues,
   verifyDnsDelegation,
   verifyEmailToken,
   verifyIssuerSignature,
-  verifyKeyBinding,
 ];
 
 async function compilePublicApi(input: VerifyEmailTokenInput): Promise<void> {
@@ -167,7 +167,7 @@ type PublicTypes = readonly [
   JsonWebKeySet,
   KbClaims,
   KbHeader,
-  KeyBindingVerifiedToken,
+  KeyBindingPreflightToken,
   ParsedToken,
   PublicJwk,
   ResolvedAddress,
@@ -206,6 +206,10 @@ void describe("public API", () => {
     assert.equal(publicApi.createRequestControl, undefined);
     // @ts-expect-error runControlledOperation is an internal primitive.
     assert.equal(publicApi.runControlledOperation, undefined);
+    // @ts-expect-error The pre-v1 final key-binding stage was replaced by preflight.
+    assert.equal(publicApi.verifyKeyBinding, undefined);
+    // @ts-expect-error The pre-v1 final key-binding schema was replaced by preflight.
+    assert.equal(publicApi.KeyBindingVerifiedTokenSchema, undefined);
     void compilePublicApi;
     void rejectIncompleteInputAtCompileTime;
     void acceptPublicTypes;

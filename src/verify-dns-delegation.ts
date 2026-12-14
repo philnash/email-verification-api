@@ -11,8 +11,7 @@ import { err, errorCause, ok, type Result } from "./result.js";
 import { containsAsciiWhitespaceOrControl } from "./security-text.js";
 import {
   AbortSignalSchema,
-  DnsVerifiedTokenSchema,
-  ExpectedValuesValidatedTokenSchema,
+  KeyBindingPreflightTokenSchema,
   TimeoutMillisecondsSchema,
   type DnsVerifiedToken,
 } from "./schemas.js";
@@ -24,7 +23,7 @@ const ResolveTxtSchema = z.custom<ResolveTxt>(
 );
 
 const VerifyDnsDelegationInputSchema = z.object({
-  token: ExpectedValuesValidatedTokenSchema,
+  token: KeyBindingPreflightTokenSchema,
   resolveTxt: ResolveTxtSchema.optional().transform(
     (value) => value ?? defaultResolveTxt,
   ),
@@ -38,38 +37,40 @@ const DnsRecordsSchema = z.array(z.array(z.string()));
 const IssuerValueSchema = z.string().min(1);
 
 export function canonicalIssuer(value: unknown): Result<string> {
+  let stringResult: ReturnType<typeof IssuerValueSchema.safeParse>;
   try {
-    const stringResult = IssuerValueSchema.safeParse(value);
-    if (!stringResult.success) {
-      return invalidIssuer(
-        "Issuer must be a DNS hostname or a strict HTTPS URL.",
-        stringResult.error,
-      );
-    }
-
-    const issuer = stringResult.data;
-    if (issuer !== issuer.trim()) {
-      return invalidIssuer("Issuer must not contain surrounding whitespace.");
-    }
-    if (containsAsciiWhitespaceOrControl(issuer)) {
-      return invalidIssuer(
-        "Issuer must not contain ASCII whitespace or control characters.",
-      );
-    }
-
-    const hostname = issuerLooksLikeUrl(issuer)
-      ? hostnameFromUrl(issuer)
-      : normalizeHostname(issuer);
-    if (hostname === undefined) {
-      return invalidIssuer(
-        "Issuer must be a valid DNS hostname or an HTTPS URL without credentials, a non-default port, path, query, or fragment.",
-      );
-    }
-
-    return ok(hostname);
+    stringResult = IssuerValueSchema.safeParse(value);
   } catch (cause) {
     return invalidIssuer("Issuer could not be read safely.", cause);
   }
+
+  if (!stringResult.success) {
+    return invalidIssuer(
+      "Issuer must be a DNS hostname or a strict HTTPS URL.",
+      stringResult.error,
+    );
+  }
+
+  const issuer = stringResult.data;
+  if (issuer !== issuer.trim()) {
+    return invalidIssuer("Issuer must not contain surrounding whitespace.");
+  }
+  if (containsAsciiWhitespaceOrControl(issuer)) {
+    return invalidIssuer(
+      "Issuer must not contain ASCII whitespace or control characters.",
+    );
+  }
+
+  const hostname = issuerLooksLikeUrl(issuer)
+    ? hostnameFromUrl(issuer)
+    : normalizeHostname(issuer);
+  if (hostname === undefined) {
+    return invalidIssuer(
+      "Issuer must be a valid DNS hostname or an HTTPS URL without credentials, a non-default port, path, query, or fragment.",
+    );
+  }
+
+  return ok(hostname);
 }
 
 export async function verifyDnsDelegation(
@@ -81,10 +82,7 @@ export async function verifyDnsDelegation(
   const { signal } = inputResult.value;
   return verifyDnsDelegationWithControl(
     inputResult.value,
-    createRequestControl({
-      ...(signal === undefined ? {} : { signal }),
-      timeoutMs: null,
-    }),
+    createRequestControl({ signal, timeoutMs: null }),
   );
 }
 
@@ -98,16 +96,17 @@ export async function verifyDnsDelegationWithControl(
     return interruptionResult("dns", "DNS verification", initialInterruption);
   }
 
-  const claimedIssuerResult = canonicalIssuer(token.token.evt.claims.iss);
-  if (!claimedIssuerResult.ok) {
-    return dnsError(
-      "ISSUER_MISMATCH",
-      "The EVT issuer is not a valid issuer hostname or HTTPS URL.",
-      claimedIssuerResult.error.cause,
+  const claimedIssuerResult = canonicalIssuer(token.token.token.evt.claims.iss);
+  if (!claimedIssuerResult.ok || claimedIssuerResult.value !== token.issuer) {
+    return invalidInput(
+      "DNS verification requires a preflight token with a consistent canonical issuer.",
+      claimedIssuerResult.ok ? undefined : claimedIssuerResult.error.cause,
     );
   }
 
-  const emailDomain = token.email.slice(token.email.lastIndexOf("@") + 1);
+  const emailDomain = token.token.email.slice(
+    token.token.email.lastIndexOf("@") + 1,
+  );
   const dnsTarget = `_email-verification.${emailDomain}`;
   const recordsResult = await resolveRecords(
     resolveTxt,
@@ -124,26 +123,8 @@ export async function verifyDnsDelegationWithControl(
     );
   }
 
-  const joinedRecords = recordsResult.value.map((chunks) => chunks.join(""));
-  const issuerRecords = joinedRecords.filter((record) =>
-    record.startsWith("iss="),
-  );
-
-  if (issuerRecords.length === 0) {
-    return dnsError(
-      "DNS_DELEGATION_MISSING",
-      `No issuer delegation was found at ${dnsTarget}.`,
-    );
-  }
-  if (issuerRecords.length > 1) {
-    return dnsError(
-      "DNS_DELEGATION_AMBIGUOUS",
-      `More than one issuer delegation was found at ${dnsTarget}.`,
-    );
-  }
-
-  const issuerRecord = issuerRecords[0];
-  if (issuerRecord === undefined) {
+  const issuerRecord = recordsResult.value[0]?.join("");
+  if (!issuerRecord?.startsWith("iss=")) {
     return dnsError(
       "DNS_DELEGATION_MISSING",
       `No issuer delegation was found at ${dnsTarget}.`,
@@ -173,32 +154,15 @@ export async function verifyDnsDelegationWithControl(
     );
   }
 
-  try {
-    const verifiedResult = DnsVerifiedTokenSchema.safeParse({
-      token,
-      issuer: claimedIssuerResult.value,
-    });
-    const finalInterruption = checkInterruption(control);
-    if (finalInterruption !== undefined) {
-      return interruptionResult("dns", "DNS verification", finalInterruption);
-    }
-    if (!verifiedResult.success) {
-      return invalidInput(
-        "The DNS-verified token could not be represented safely.",
-        verifiedResult.error,
-      );
-    }
-    return ok(verifiedResult.data);
-  } catch (cause) {
-    const finalInterruption = checkInterruption(control);
-    if (finalInterruption !== undefined) {
-      return interruptionResult("dns", "DNS verification", finalInterruption);
-    }
-    return invalidInput(
-      "The DNS-verified token could not be represented safely.",
-      cause,
-    );
+  const finalInterruption = checkInterruption(control);
+  if (finalInterruption !== undefined) {
+    return interruptionResult("dns", "DNS verification", finalInterruption);
   }
+
+  return ok({
+    token,
+    issuer: claimedIssuerResult.value,
+  });
 }
 
 function parseInput(
@@ -208,7 +172,7 @@ function parseInput(
     const result = VerifyDnsDelegationInputSchema.safeParse(input);
     if (!result.success) {
       return invalidInput(
-        "DNS verification requires an expected-values-validated token and optional TXT resolver, signal, and timeout.",
+        "DNS verification requires a key-binding-preflight token and optional TXT resolver, signal, and timeout.",
         result.error,
       );
     }
@@ -288,31 +252,23 @@ function hostnameFromUrl(value: string): string | undefined {
   try {
     const url = new URL(value);
     if (
-      url.protocol !== "https:" ||
       url.username !== "" ||
       url.password !== "" ||
       url.port !== "" ||
-      url.pathname !== "/" ||
-      url.search !== "" ||
-      url.hash !== ""
+      url.pathname !== "/"
     ) {
       return undefined;
     }
     return normalizeHostname(url.hostname);
   } catch {
-    return undefined;
+    // Invalid URL syntax has no canonical hostname.
   }
+  return undefined;
 }
 
 function normalizeHostname(value: string): string | undefined {
   const withoutTrailingDot = value.endsWith(".") ? value.slice(0, -1) : value;
-  if (
-    withoutTrailingDot.length === 0 ||
-    withoutTrailingDot.length > 253 ||
-    withoutTrailingDot.endsWith(".")
-  ) {
-    return undefined;
-  }
+  if (withoutTrailingDot.length > 253) return undefined;
 
   const labels = withoutTrailingDot.split(".");
   const validLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/iu;

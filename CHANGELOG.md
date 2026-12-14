@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Require the metadata `issuer` to exactly match the DNS-delegated HTTPS origin before fetching signing keys.
+- Reordered `verifyEmailToken()` so key-binding signatures, presentation hashes, and issuer safety are checked before any DNS or HTTP request.
+- Replaced the pre-v1 `verifyKeyBinding()` staged API and `KeyBindingVerifiedToken` type with `preflightKeyBinding()` and `KeyBindingPreflightToken`; the main `verifyEmailToken()` API remains unchanged.
+
 ## [0.2.0] - 2026-09-07
 
 ### Added

@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseToken } from "../src/parse-token.js";
-import type { Result, VerificationErrorCode } from "../src/result.js";
-import {
-  DnsVerifiedTokenSchema,
-  type ExpectedValuesValidatedToken,
-} from "../src/schemas.js";
+import type { KeyBindingPreflightToken } from "../src/schemas.js";
+import { preflightKeyBinding } from "../src/preflight-key-binding.js";
 import { validateExpectedValues } from "../src/validate-expected-values.js";
 import {
   canonicalIssuer,
   verifyDnsDelegation,
 } from "../src/verify-dns-delegation.js";
+import { assertVerificationError } from "./helpers/assert-result.js";
+import {
+  boundedDeferred,
+  withinFixtureWatchdogs,
+} from "./helpers/bounded-deferred.js";
 import { createResolveTxtFixture } from "./helpers/network-fixture.js";
 import {
   createTokenFixture,
@@ -19,9 +21,9 @@ import {
 
 const nowEpochSeconds = 1_800_000_000;
 
-async function createValidatedToken(
+async function createPreflightToken(
   options: TokenFixtureOptions = {},
-): Promise<ExpectedValuesValidatedToken> {
+): Promise<KeyBindingPreflightToken> {
   const fixture = await createTokenFixture(options);
   const parsed = await parseToken(fixture.token);
   assert.equal(parsed.ok, true);
@@ -34,21 +36,31 @@ async function createValidatedToken(
     now: () => nowEpochSeconds * 1_000,
   });
   assert.equal(validated.ok, true);
-  return validated.value;
+  const preflight = await preflightKeyBinding({ token: validated.value });
+  assert.equal(preflight.ok, true);
+  return preflight.value;
 }
 
-function assertErrorCode(
-  result: Result<unknown>,
-  code: VerificationErrorCode,
+function assertDnsError(
+  result: Parameters<typeof assertVerificationError>[0],
+  code: Parameters<typeof assertVerificationError>[1]["code"],
+  cause?: "present" | "absent",
+  context?: string,
 ): void {
-  assert.equal(result.ok, false);
-  assert.equal(result.error.code, code);
-  assert.equal(result.error.stage, "dns");
+  assertVerificationError(
+    result,
+    {
+      stage: "dns",
+      code,
+      ...(cause === undefined ? {} : { cause }),
+    },
+    context,
+  );
 }
 
 void describe("verifyDnsDelegation", () => {
   void it("joins TXT chunks and verifies the sole issuer", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const resolver = createResolveTxtFixture([
       ["iss=accounts.", "example.com"],
     ]);
@@ -77,7 +89,7 @@ void describe("verifyDnsDelegation", () => {
     ];
 
     for (const testCase of cases) {
-      const validated = await createValidatedToken({
+      const validated = await createPreflightToken({
         issuer: testCase.claimedIssuer,
       });
       const result = await verifyDnsDelegation({
@@ -92,7 +104,7 @@ void describe("verifyDnsDelegation", () => {
   });
 
   void it("normalizes host casing and one trailing dot", async () => {
-    const validated = await createValidatedToken({
+    const validated = await createPreflightToken({
       issuer: "https://ACCOUNTS.Example.COM./",
     });
     const result = await verifyDnsDelegation({
@@ -105,7 +117,7 @@ void describe("verifyDnsDelegation", () => {
   });
 
   void it("queries DNS even when the issuer equals the email domain", async () => {
-    const validated = await createValidatedToken({
+    const validated = await createPreflightToken({
       issuer: "example.com",
     });
     const resolver = createResolveTxtFixture([["iss=example.com"]]);
@@ -120,7 +132,7 @@ void describe("verifyDnsDelegation", () => {
   });
 
   void it("leaves TXT resolution unbounded when timeoutMs is null", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const result = await verifyDnsDelegation({
       token: validated,
       timeoutMs: null,
@@ -131,48 +143,109 @@ void describe("verifyDnsDelegation", () => {
   });
 
   void it("times out TXT resolution without starting later work", async () => {
-    const validated = await createValidatedToken();
-    const result = await verifyDnsDelegation({
-      token: validated,
-      timeoutMs: 1,
-      resolveTxt: () => new Promise<string[][]>(() => undefined),
-    });
-
-    assertErrorCode(result, "REQUEST_TIMEOUT");
-  });
-
-  void it("aborts TXT resolution and ignores a late rejection", async () => {
-    const validated = await createValidatedToken();
-    const controller = new AbortController();
-    let rejectLookup!: (cause: unknown) => void;
+    const validated = await createPreflightToken();
+    const deferreds: {
+      cleanup(): void;
+      fallbackReached(): boolean;
+    }[] = [];
     let markLookupStarted!: () => void;
     const lookupStarted = new Promise<void>((resolve) => {
       markLookupStarted = resolve;
     });
-    const pending = verifyDnsDelegation({
-      token: validated,
-      signal: controller.signal,
-      timeoutMs: null,
-      resolveTxt: () =>
-        new Promise<string[][]>((_resolve, reject) => {
-          rejectLookup = reject;
+
+    let result: Parameters<typeof assertVerificationError>[0];
+    try {
+      const pending = verifyDnsDelegation({
+        token: validated,
+        timeoutMs: 1,
+        resolveTxt: () => {
           markLookupStarted();
-        }),
-    });
+          const deferred = boundedDeferred([["iss=accounts.example.com"]], 250);
+          deferreds.push(deferred);
+          return deferred.promise;
+        },
+      });
+      result = await withinFixtureWatchdogs(lookupStarted, pending, 1_000);
 
-    await lookupStarted;
-    controller.abort("DO_NOT_EXPOSE");
-    const result = await pending;
-    assertErrorCode(result, "REQUEST_ABORTED");
-    assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
-
-    rejectLookup(new Error("late DNS failure"));
-    await new Promise<void>((resolve) => setImmediate(resolve));
+      assertVerificationError(result, {
+        stage: "dns",
+        code: "REQUEST_TIMEOUT",
+        cause: "absent",
+      });
+      assert.match(result.error.message, /TXT lookup/);
+      assert.ok(
+        result.error.message.includes("_email-verification.example.com"),
+      );
+    } finally {
+      for (const deferred of deferreds) deferred.cleanup();
+    }
+    assert.equal(deferreds.length, 1);
+    assert.equal(
+      deferreds.every((deferred) => !deferred.fallbackReached()),
+      true,
+    );
   });
 
-  void it("rejects absent or malformed delegation records", async () => {
-    const validated = await createValidatedToken();
-    const recordSets = [[], [[]], [["v=unrelated"]], [["iss="]]];
+  void it("aborts TXT resolution and ignores a late rejection", async () => {
+    const validated = await createPreflightToken();
+    const controller = new AbortController();
+    let rejectLookup!: (cause: unknown) => void;
+    let markLookupStarted!: () => void;
+    const deferreds: {
+      cleanup(): void;
+      fallbackReached(): boolean;
+    }[] = [];
+    const lookupStarted = new Promise<void>((resolve) => {
+      markLookupStarted = resolve;
+    });
+
+    try {
+      const pending = verifyDnsDelegation({
+        token: validated,
+        signal: controller.signal,
+        timeoutMs: null,
+        resolveTxt: () => {
+          markLookupStarted();
+          const deferred = boundedDeferred([["iss=accounts.example.com"]], 250);
+          deferreds.push(deferred);
+          const lateRejection = new Promise<string[][]>((_resolve, reject) => {
+            rejectLookup = reject;
+          });
+          controller.abort("DO_NOT_EXPOSE");
+          return Promise.race([deferred.promise, lateRejection]);
+        },
+      });
+      const result = await withinFixtureWatchdogs(
+        lookupStarted,
+        pending,
+        1_000,
+      );
+      assertVerificationError(result, {
+        stage: "dns",
+        code: "REQUEST_ABORTED",
+        cause: "absent",
+      });
+      assert.match(result.error.message, /TXT lookup/);
+      assert.ok(
+        result.error.message.includes("_email-verification.example.com"),
+      );
+      assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
+
+      rejectLookup(new Error("late DNS failure"));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } finally {
+      for (const deferred of deferreds) deferred.cleanup();
+    }
+    assert.equal(deferreds.length, 1);
+    assert.equal(
+      deferreds.every((deferred) => !deferred.fallbackReached()),
+      true,
+    );
+  });
+
+  void it("rejects absent delegation records", async () => {
+    const validated = await createPreflightToken();
+    const recordSets = [[], [[]], [["v=unrelated"]]];
 
     for (const records of recordSets) {
       const result = await verifyDnsDelegation({
@@ -180,23 +253,33 @@ void describe("verifyDnsDelegation", () => {
         resolveTxt: () => Promise.resolve(records),
       });
 
-      assertErrorCode(result, "DNS_DELEGATION_MISSING");
+      assertDnsError(result, "DNS_DELEGATION_MISSING", "absent");
     }
   });
 
+  void it("rejects malformed delegation records", async () => {
+    const validated = await createPreflightToken();
+    const result = await verifyDnsDelegation({
+      token: validated,
+      resolveTxt: () => Promise.resolve([["iss="]]),
+    });
+
+    assertDnsError(result, "DNS_DELEGATION_MISSING", "present");
+  });
+
   void it("rejects more than one TXT record as ambiguous", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const result = await verifyDnsDelegation({
       token: validated,
       resolveTxt: () =>
         Promise.resolve([["iss=accounts.example.com"], ["v=unrelated"]]),
     });
 
-    assertErrorCode(result, "DNS_DELEGATION_AMBIGUOUS");
+    assertDnsError(result, "DNS_DELEGATION_AMBIGUOUS", "absent");
   });
 
   void it("rejects multiple issuer values as ambiguous", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const recordSets = [
       [["iss=accounts.example.com"], ["iss=backup.example.com"]],
       [["iss=accounts.example.com iss=backup.example.com"]],
@@ -208,12 +291,12 @@ void describe("verifyDnsDelegation", () => {
         resolveTxt: () => Promise.resolve(records),
       });
 
-      assertErrorCode(result, "DNS_DELEGATION_AMBIGUOUS");
+      assertDnsError(result, "DNS_DELEGATION_AMBIGUOUS", "absent");
     }
   });
 
   void it("rejects issuer values containing injected URL components", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const invalidIssuers = [
       " accounts.example.com",
       "accounts.example.com ",
@@ -232,12 +315,12 @@ void describe("verifyDnsDelegation", () => {
         resolveTxt: () => Promise.resolve([[`iss=${issuer}`]]),
       });
 
-      assertErrorCode(result, "DNS_DELEGATION_MISSING");
+      assertDnsError(result, "DNS_DELEGATION_MISSING", "absent");
     }
   });
 
   void it("requires an exact match rather than a hostname suffix match", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const mismatches = [
       "other.example.com",
       "evilaccounts.example.com",
@@ -250,31 +333,12 @@ void describe("verifyDnsDelegation", () => {
         resolveTxt: () => Promise.resolve([[`iss=${issuer}`]]),
       });
 
-      assertErrorCode(result, "ISSUER_MISMATCH");
-    }
-  });
-
-  void it("rejects an invalid claimed issuer", async () => {
-    const invalidIssuers = [
-      "http://accounts.example.com",
-      "https://accounts.example.com/path",
-      "https://accounts.example.com:8443",
-      "accounts.example.com/path",
-    ];
-
-    for (const issuer of invalidIssuers) {
-      const validated = await createValidatedToken({ issuer });
-      const result = await verifyDnsDelegation({
-        token: validated,
-        resolveTxt: () => Promise.resolve([["iss=accounts.example.com"]]),
-      });
-
-      assertErrorCode(result, "ISSUER_MISMATCH");
+      assertDnsError(result, "ISSUER_MISMATCH", "absent");
     }
   });
 
   void it("turns DNS errors and arbitrary rejections into failures", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const failures: unknown[] = [
       Object.assign(new Error("name not found"), { code: "ENOTFOUND" }),
       Object.assign(new Error("no records"), { code: "ENODATA" }),
@@ -293,14 +357,14 @@ void describe("verifyDnsDelegation", () => {
         }),
       });
 
-      assertErrorCode(result, "DNS_LOOKUP_FAILED");
+      assertDnsError(result, "DNS_LOOKUP_FAILED", "present");
       if (result.ok) assert.fail("Expected DNS lookup to fail.");
       assert.equal(typeof result.error.cause, "string");
     }
   });
 
   void it("contains hostile resolver rejection values", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const throwingPrototype = new Proxy(
       {},
       {
@@ -327,14 +391,14 @@ void describe("verifyDnsDelegation", () => {
         }),
       });
 
-      assertErrorCode(result, "DNS_LOOKUP_FAILED");
+      assertDnsError(result, "DNS_LOOKUP_FAILED", "present");
       if (result.ok) assert.fail("Expected DNS lookup to fail.");
       assert.equal(result.error.cause, "Unknown error");
     }
   });
 
   void it("rejects malformed resolver output without throwing", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const hostileRecords = new Proxy(
       {},
       {
@@ -355,12 +419,12 @@ void describe("verifyDnsDelegation", () => {
         resolveTxt: () => Promise.resolve(output),
       });
 
-      assertErrorCode(result, "DNS_LOOKUP_FAILED");
+      assertDnsError(result, "DNS_LOOKUP_FAILED", "present");
     }
   });
 
   void it("contains hostile array resolver output without throwing", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const hostileRecords = new Proxy<string[][]>([], {
       get(_target, property) {
         if (property === "then") {
@@ -375,11 +439,11 @@ void describe("verifyDnsDelegation", () => {
       resolveTxt: () => Promise.resolve(hostileRecords),
     });
 
-    assertErrorCode(result, "DNS_LOOKUP_FAILED");
+    assertDnsError(result, "DNS_LOOKUP_FAILED", "present");
   });
 
   void it("prefers caller cancellation triggered while validating resolver output", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const controller = new AbortController();
     const records = new Proxy<string[][]>([["v=unrelated"]], {
       get(target, property, receiver): unknown {
@@ -395,40 +459,103 @@ void describe("verifyDnsDelegation", () => {
       resolveTxt: () => Promise.resolve(records),
     });
 
-    assertErrorCode(result, "REQUEST_ABORTED");
+    assertVerificationError(result, {
+      stage: "dns",
+      code: "REQUEST_ABORTED",
+      cause: "absent",
+    });
+    assert.match(result.error.message, /TXT lookup response/);
+    assert.ok(result.error.message.includes("_email-verification.example.com"));
     assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
   });
 
-  void it("checks caller cancellation after final DNS token validation", async () => {
-    const validated = await createValidatedToken();
+  void it("prefers caller cancellation when resolver output throws during validation", async () => {
+    const token = await createPreflightToken();
     const controller = new AbortController();
-    const originalSafeParse = DnsVerifiedTokenSchema.safeParse.bind(
-      DnsVerifiedTokenSchema,
-    );
-    DnsVerifiedTokenSchema.safeParse = (value: unknown) => {
-      const parsed = originalSafeParse(value);
-      controller.abort("DO_NOT_EXPOSE");
-      return parsed;
-    };
+    const records = new Proxy<string[][]>([], {
+      get(target, property, receiver): unknown {
+        if (property === "then") return undefined;
+        if (property === "length") {
+          controller.abort("DO_NOT_EXPOSE");
+          throw new Error("records unavailable");
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
 
-    try {
-      const result = await verifyDnsDelegation({
-        token: validated,
-        signal: controller.signal,
-        resolveTxt: () => Promise.resolve([["iss=accounts.example.com"]]),
-      });
+    const result = await verifyDnsDelegation({
+      token,
+      signal: controller.signal,
+      resolveTxt: () => Promise.resolve(records),
+    });
 
-      assertErrorCode(result, "REQUEST_ABORTED");
-      assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
-    } finally {
-      DnsVerifiedTokenSchema.safeParse = originalSafeParse;
-    }
+    assertVerificationError(result, {
+      stage: "dns",
+      code: "REQUEST_ABORTED",
+      cause: "absent",
+    });
+    assert.match(result.error.message, /TXT lookup response/);
+    assert.ok(result.error.message.includes("_email-verification.example.com"));
+    assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
+  });
+
+  void it("checks caller cancellation after resolver output validation", async () => {
+    const validated = await createPreflightToken();
+    const controller = new AbortController();
+    const records = new Proxy<string[][]>([["iss=accounts.example.com"]], {
+      get(target, property, receiver): unknown {
+        if (property === "then") return undefined;
+        if (property === "length") {
+          queueMicrotask(() => {
+            controller.abort("DO_NOT_EXPOSE");
+          });
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+
+    const result = await verifyDnsDelegation({
+      token: validated,
+      signal: controller.signal,
+      resolveTxt: () => Promise.resolve(records),
+    });
+
+    assertVerificationError(result, {
+      stage: "dns",
+      code: "REQUEST_ABORTED",
+      cause: "absent",
+    });
+    assert.match(result.error.message, /DNS verification/);
+    assert.equal(JSON.stringify(result).includes("DO_NOT_EXPOSE"), false);
+  });
+
+  void it("checks caller cancellation before inconsistent preflight issuer validation", async () => {
+    const token = await createPreflightToken();
+    token.issuer = "different.example.com";
+    const controller = new AbortController();
+    controller.abort("DO_NOT_EXPOSE");
+    let calls = 0;
+
+    const result = await verifyDnsDelegation({
+      token,
+      signal: controller.signal,
+      resolveTxt: () => {
+        calls += 1;
+        return Promise.resolve([]);
+      },
+    });
+
+    assertVerificationError(result, {
+      stage: "dns",
+      code: "REQUEST_ABORTED",
+      cause: "absent",
+    });
+    assert.match(result.error.message, /DNS verification/);
+    assert.equal(calls, 0);
   });
 
   void it("checks caller cancellation before DNS semantic work", async () => {
-    const validated = await createValidatedToken({
-      issuer: "http://accounts.example.com",
-    });
+    const validated = await createPreflightToken();
     const controller = new AbortController();
     controller.abort("DO_NOT_EXPOSE");
     let resolverCalled = false;
@@ -442,7 +569,12 @@ void describe("verifyDnsDelegation", () => {
       },
     });
 
-    assertErrorCode(result, "REQUEST_ABORTED");
+    assertVerificationError(result, {
+      stage: "dns",
+      code: "REQUEST_ABORTED",
+      cause: "absent",
+    });
+    assert.match(result.error.message, /DNS verification/);
     assert.equal(resolverCalled, false);
 
     const invalidInputResult = await verifyDnsDelegation({
@@ -450,11 +582,28 @@ void describe("verifyDnsDelegation", () => {
       signal: controller.signal,
       timeoutMs: 0,
     });
-    assertErrorCode(invalidInputResult, "INVALID_INPUT");
+    assertDnsError(invalidInputResult, "INVALID_INPUT", "present");
+  });
+
+  void it("rejects an inconsistent preflight issuer before DNS", async () => {
+    const preflight = await createPreflightToken();
+    preflight.token.token.evt.claims.iss = "attacker.example.com";
+    let resolverCalls = 0;
+
+    const result = await verifyDnsDelegation({
+      token: preflight,
+      resolveTxt: () => {
+        resolverCalls += 1;
+        return Promise.resolve([["iss=accounts.example.com"]]);
+      },
+    });
+
+    assertDnsError(result, "INVALID_INPUT", "absent");
+    assert.equal(resolverCalls, 0);
   });
 
   void it("rejects invalid and hostile public input without throwing", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const getterInput = Object.defineProperty(
       { token: validated },
       "resolveTxt",
@@ -489,7 +638,7 @@ void describe("verifyDnsDelegation", () => {
 
     for (const input of inputs) {
       const result = await verifyDnsDelegation(input);
-      assertErrorCode(result, "INVALID_INPUT");
+      assertDnsError(result, "INVALID_INPUT", "present");
     }
   });
 
@@ -510,12 +659,12 @@ void describe("verifyDnsDelegation", () => {
       },
     });
 
-    assertErrorCode(result, "INVALID_INPUT");
+    assertDnsError(result, "INVALID_INPUT", "present");
     assert.equal(resolverCalled, false);
   });
 
   void it("rejects ASCII whitespace and controls in a delegated HTTPS authority", async () => {
-    const validated = await createValidatedToken();
+    const validated = await createPreflightToken();
     const invalidIssuers = [
       "https://accounts.\texample.com",
       "https://accounts.\rexample.com",
@@ -531,67 +680,170 @@ void describe("verifyDnsDelegation", () => {
         resolveTxt: () => Promise.resolve([[`iss=${issuer}`]]),
       });
 
-      assertErrorCode(result, "DNS_DELEGATION_MISSING");
+      assertDnsError(result, "DNS_DELEGATION_MISSING", "absent");
     }
   });
 
-  void it("rejects ASCII whitespace and controls in a claimed HTTPS authority", async () => {
-    const invalidIssuers = [
-      "https://accounts.\texample.com",
-      "https://accounts.\rexample.com",
-      "https://accounts.\nexample.com",
-    ];
-
-    for (const issuer of invalidIssuers) {
-      const validated = await createValidatedToken({ issuer });
-      const result = await verifyDnsDelegation({
-        token: validated,
-        resolveTxt: () => Promise.resolve([["iss=accounts.example.com"]]),
-      });
-
-      assertErrorCode(result, "ISSUER_MISMATCH");
+  void it("reports distinct canonical issuer whitespace diagnostics", () => {
+    for (const issuer of [
+      " accounts.example.com",
+      "accounts.example.com ",
+      "\u00a0accounts.example.com",
+    ]) {
+      const result = canonicalIssuer(issuer);
+      assertDnsError(result, "INVALID_INPUT", "absent");
+      assert.equal(result.ok, false);
+      assert.match(result.error.message, /surrounding whitespace/i);
     }
+
+    const result = canonicalIssuer("accounts.\texample.com");
+    assertDnsError(result, "INVALID_INPUT", "absent");
+    assert.equal(result.ok, false);
+    assert.match(result.error.message, /ASCII.*(whitespace|control)/i);
   });
 
-  void it("canonicalizes only valid DNS hostnames and strict HTTPS URLs", () => {
+  void it("contains hostile issuer values that throw during schema parsing", () => {
+    const input = Object.defineProperty({}, "length", {
+      get() {
+        throw new Error("length unavailable");
+      },
+    });
+    let result: ReturnType<typeof canonicalIssuer> | undefined;
+
+    assert.doesNotThrow(() => {
+      result = canonicalIssuer(input);
+    });
+    assert.ok(result !== undefined);
+    assertDnsError(result, "INVALID_INPUT", "present");
+  });
+
+  void it("canonicalizes valid DNS hostname boundaries", () => {
+    const hostnameAtMaxLength = [63, 63, 63, 61]
+      .map((length, index) => String.fromCharCode(97 + index).repeat(length))
+      .join(".");
     const validCases = [
-      ["Accounts.Example.COM", "accounts.example.com"],
-      ["accounts.example.com.", "accounts.example.com"],
-      ["https://Accounts.Example.COM/", "accounts.example.com"],
-      ["https://accounts.example.com:443", "accounts.example.com"],
+      {
+        name: "mixed case hostname",
+        input: "Accounts.Example.COM",
+        expected: "accounts.example.com",
+      },
+      {
+        name: "one trailing dot",
+        input: "accounts.example.com.",
+        expected: "accounts.example.com",
+      },
+      {
+        name: "one-character label",
+        input: "a.example.com",
+        expected: "a.example.com",
+      },
+      {
+        name: "253-character hostname",
+        input: hostnameAtMaxLength,
+        expected: hostnameAtMaxLength,
+      },
     ];
+
+    for (const testCase of validCases) {
+      const result = canonicalIssuer(testCase.input);
+      assert.equal(result.ok, true, testCase.name);
+      assert.equal(result.value, testCase.expected, testCase.name);
+    }
+  });
+
+  void it("rejects invalid DNS hostname boundaries independently", () => {
+    const hostnameOverMaxLength = [63, 63, 63, 62]
+      .map((length, index) => String.fromCharCode(97 + index).repeat(length))
+      .join(".");
+    const invalidCases = [
+      { name: "empty hostname", input: "" },
+      { name: "empty middle label", input: "accounts..example.com" },
+      { name: "leading hyphen", input: "-accounts.example.com" },
+      { name: "trailing hyphen", input: "accounts.example.com-" },
+      { name: "two trailing dots", input: "accounts.example.com.." },
+      { name: "254-character hostname", input: hostnameOverMaxLength },
+    ];
+
+    for (const testCase of invalidCases) {
+      assertDnsError(
+        canonicalIssuer(testCase.input),
+        "INVALID_INPUT",
+        testCase.input === "" ? "present" : "absent",
+        testCase.name,
+      );
+    }
+  });
+
+  void it("accepts strict HTTPS issuer URL boundaries", () => {
+    const validCases = [
+      ["https://Accounts.Example.COM/", "accounts.example.com"],
+      ["HTTPS://accounts.example.com/", "accounts.example.com"],
+      ["https://accounts.example.com:443", "accounts.example.com"],
+    ] as const;
 
     for (const [input, expected] of validCases) {
       const result = canonicalIssuer(input);
-      assert.equal(result.ok, true);
-      assert.equal(result.value, expected);
+      assert.equal(result.ok, true, input);
+      assert.equal(result.value, expected, input);
     }
+  });
 
-    const invalidCases: unknown[] = [
-      "",
-      " accounts.example.com",
-      "accounts..example.com",
-      "-accounts.example.com",
-      "accounts.example.com-",
-      "accounts.example.com/path",
-      "http://accounts.example.com",
-      "https://user:pass@accounts.example.com",
-      "https://accounts.example.com:8443",
-      "https://accounts.example.com/path",
-      "https://accounts.example.com?query=value",
-      "https://accounts.example.com#fragment",
-      "https://accounts.\texample.com",
-      "https://accounts.\rexample.com",
-      "https://accounts.\nexample.com",
-      "https://accounts.\u000bexample.com",
-      "https://accounts. example.com",
-      "https://accounts.\u007fexample.com",
-      42,
-      null,
+  void it("rejects one invalid HTTPS URL component per boundary case", () => {
+    const invalidCases = [
+      { name: "malformed URL", input: "https://[" },
+      { name: "unsupported protocol", input: "http://accounts.example.com" },
+      {
+        name: "prefixed HTTPS scheme",
+        input: "custom:https://accounts.example.com",
+      },
+      {
+        name: "prefixed HTTPS scheme with root path",
+        input: "prefixhttps://accounts.example.com/",
+      },
+      { name: "username", input: "https://user@accounts.example.com" },
+      { name: "password", input: "https://:pass@accounts.example.com" },
+      {
+        name: "non-default port",
+        input: "https://accounts.example.com:8443",
+      },
+      { name: "path", input: "https://accounts.example.com/path" },
+      { name: "query", input: "https://accounts.example.com?query=value" },
+      { name: "empty query", input: "https://accounts.example.com?" },
+      { name: "fragment", input: "https://accounts.example.com#fragment" },
+      { name: "empty fragment", input: "https://accounts.example.com#" },
+      {
+        name: "prefix before URL",
+        input: "prefixhttps://accounts.example.com",
+      },
+      {
+        name: "suffix after URL",
+        input: "https://accounts.example.com/suffix",
+      },
+      {
+        name: "normalized-away dot path",
+        input: "https://accounts.example.com/./",
+      },
+      {
+        name: "normalized-away parent path",
+        input: "https://accounts.example.com/a/..",
+      },
+      {
+        name: "normalized-away encoded-dot path",
+        input: "https://accounts.example.com/%2e/",
+      },
+      {
+        name: "backslash path",
+        input: "https://accounts.example.com\\path",
+      },
     ];
 
-    for (const input of invalidCases) {
-      assert.equal(canonicalIssuer(input).ok, false);
+    for (const testCase of invalidCases) {
+      assertDnsError(
+        canonicalIssuer(testCase.input),
+        "INVALID_INPUT",
+        "absent",
+        testCase.name,
+      );
     }
   });
 });

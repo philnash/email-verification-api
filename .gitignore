@@ -4,6 +4,8 @@ dist/
 .worktrees/
 .e2e/
 coverage/
+mutation/
+.stryker-tmp/
 .env
 .env.*
 .DS_Store

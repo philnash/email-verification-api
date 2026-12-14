@@ -256,13 +256,17 @@ type VerifiedEmail = {
 
 ## Verification order
 
-`verifyEmailToken()` performs all the required verifications of the token in the following order. If any stage fails the function returns with an error object that describes what failed.
+`verifyEmailToken()` is the main entry point. It performs the required verifications in the following order, with every local check that can fail completed before DNS or HTTP requests begin. If any stage fails, the function returns an error object that describes what failed.
 
 1. `parseToken()` validates the [SD-JWT token](https://curity.io/resources/learn/selective-disclosure-jwt/) and resolves disclosures.
 2. `validateExpectedValues()` rejects unexpected claims and stale tokens before network access.
-3. `verifyDnsDelegation()` confirms that the email domain delegates to the claimed issuer. That is, the email verification is correctly served by the URL listed as the `iss` property in the token payload.
-4. `verifyIssuerSignature()` retrieves metadata and [JWKS](https://stytch.com/blog/understanding-jwks/) from the issuer, then authenticates the EVT.
-5. `verifyKeyBinding()` uses the authenticated `cnf.jwk` to verify the KB-JWT and checks its `sd_hash`.
+3. `preflightKeyBinding()` verifies the KB-JWT signature and `sd_hash` using the holder key claimed by the EVT, and rejects an unsafe issuer before network access.
+4. `verifyDnsDelegation()` confirms that the email domain delegates to the claimed issuer. That is, the email verification is correctly served by the URL listed as the `iss` property in the token payload.
+5. `verifyIssuerSignature()` fetches issuer metadata. The metadata `issuer` must exactly match the delegated HTTPS origin (for example, `https://accounts.example.com`, without a trailing slash). A missing or mismatched issuer returns `METADATA_INVALID` before any [JWKS](https://stytch.com/blog/understanding-jwks/) request. The verifier then uses the issuer's keys to authenticate the exact EVT and the `cnf.jwk` used during preflight.
+
+After these stages succeed, `verifyEmailToken()` returns the verified email result.
+
+The holder key is only a claim when key-binding preflight runs. A successful preflight is therefore conditional, not proof that the email is verified. The result becomes trusted only after the later DNS and issuer-signature stages authenticate the EVT that supplied that exact key.
 
 ## Errors and Results
 
@@ -379,11 +383,48 @@ Install the dependencies:
 npm install
 ```
 
-Ensure that the tests pass:
+Run the unit tests:
 
 ```sh
 npm test
 ```
+
+Coverage and mutation testing require Node.js 22.18 or newer within the Node 22
+line, or Node.js 24.11 or newer. The library and regular test suite continue to
+support Node.js 20.
+
+Generate a code coverage report:
+
+```sh
+npm run test:coverage
+```
+
+The HTML coverage report is written to `coverage/index.html`.
+
+Pull requests and pushes to `main` run coverage on Node.js 24. Both CI and
+`npm run test:coverage` require at least 95% overall coverage for each of
+lines, statements, branches and functions.
+
+Run mutation testing across the library source:
+
+```sh
+npm run test:mutation
+```
+
+The HTML mutation report is written to `mutation/index.html`, and the JSON
+mutation inventory is written to `mutation/mutation.json`. Each run overwrites these
+reports. Save a copy before running a focused check on one source file.
+
+```sh
+npm run test:mutation -- --mutate 'src/request-control.ts'
+```
+
+The [Mutation testing workflow](https://github.com/philnash/email-verification-api/actions/workflows/mutation.yml)
+runs on pushes to `main`, on Mondays at 03:17 UTC and on manual dispatch.
+It uploads both reports as the `mutation-reports` artifact and fails if the
+overall mutation score drops below 95%. Local focused runs have no minimum.
+See [Reviewing mutation results](docs/mutation-testing.md)
+for the accepted test gaps and how to compare runs.
 
 Before making a pull request, ensure that all the checks (lint, format, types, tests) pass:
 
