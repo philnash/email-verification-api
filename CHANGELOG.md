@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- CommonJS projects can now load the package with `require()` on Node.js versions that support loading ES modules that way (20.19+ and 22.12+).
+- The package now includes its TypeScript source, so source maps and "go to definition" resolve to the original code.
+
 ## [0.3.0] - 2026-12-14
 
 ### Changed
