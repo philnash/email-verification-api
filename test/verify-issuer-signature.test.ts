@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { describe, it } from "node:test";
+import fc from "fast-check";
+import { propertyParameters } from "./helpers/property-testing.js";
+import { dnsLabel } from "./helpers/property-arbitraries.js";
 import { generateKeyPair, exportJWK } from "jose";
 import { parseToken } from "../src/parse-token.js";
 import { preflightKeyBinding } from "../src/preflight-key-binding.js";
@@ -173,6 +176,66 @@ function validRoutes(issuerPublicJwk: PublicJwk) {
     [jwksUrl]: () => jsonResponse({ keys: [issuerPublicJwk] }),
   };
 }
+
+void it("verifies generated JWKS permutations and rejects missing signing keys", async () => {
+  const identified = await createDnsVerifiedFixture();
+  const unidentified = await createDnsVerifiedFixture({ includeEvtKid: false });
+  const wrongKeys: PublicJwk[] = [];
+  for (let index = 0; index < 3; index += 1) {
+    const pair = await generateKeyPair("Ed25519", { extractable: true });
+    wrongKeys.push(
+      PublicJwkSchema.parse({
+        ...(await exportJWK(pair.publicKey)),
+        kid: "issuer-key",
+        alg: "EdDSA",
+      }),
+    );
+  }
+  await fc.assert(
+    fc.asyncProperty(
+      fc.shuffledSubarray([0, 1, 2, 3, 4], { minLength: 5, maxLength: 5 }),
+      fc.boolean(),
+      dnsLabel,
+      async (order, includeEvtKid, label) => {
+        const { fixture, token } = includeEvtKid ? identified : unidentified;
+        const irrelevant = PublicJwkSchema.parse({
+          kty: "RSA",
+          n: "AQ",
+          e: "AQAB",
+          kid: label,
+        });
+        const candidates = [fixture.issuerPublicJwk, ...wrongKeys, irrelevant];
+        const keys = order.map((index) => candidates[index]);
+        const network = createFetchFixture({
+          [metadataUrl]: () => jsonResponse(metadata()),
+          [jwksUrl]: () => jsonResponse({ keys }),
+        });
+        const result = await verifyIssuerSignature({
+          token,
+          fetch: network.fetch,
+        });
+        assert.equal(result.ok, true);
+        assert.deepEqual(result.value.token, token);
+        assert.deepEqual(network.calls, [metadataUrl, jwksUrl]);
+        const missing = createFetchFixture({
+          [metadataUrl]: () => jsonResponse(metadata()),
+          [jwksUrl]: () =>
+            jsonResponse({
+              keys: keys.filter((key) => key !== fixture.issuerPublicJwk),
+            }),
+        });
+        assertVerificationError(
+          await verifyIssuerSignature({ token, fetch: missing.fetch }),
+          {
+            stage: "issuer",
+            code: "EVT_SIGNATURE_INVALID",
+          },
+        );
+      },
+    ),
+    { ...propertyParameters, numRuns: 100 },
+  );
+});
 
 function assertIssuerError(
   result: Result<unknown>,

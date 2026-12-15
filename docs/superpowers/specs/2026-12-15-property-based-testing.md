@@ -1,6 +1,6 @@
 # Property based testing for verification invariants
 
-Status: adopted pilot for address safety, timing windows and generated claims.
+Status: adopted across the runtime library.
 
 ## Recommendation and rationale
 
@@ -19,7 +19,11 @@ hostile getters, cancellation and many protocol errors. Property testing adds
 breadth across combinations and future changes; it does not by itself prove
 security, protocol compliance or coverage of unreachable defensive branches.
 
-## Initial scope
+## Investigation priorities
+
+The initial investigation ranked these opportunities. The implementation below
+now covers each runtime module with a bounded property; the broader generators
+and exhaustive scheduling work listed here remain possible extensions.
 
 | Priority | Target                           | Property and generator                                                                                                                                                                                                                 | Independent evidence                                                                                                                      |
 | -------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
@@ -40,10 +44,11 @@ verify both supported runtimes when adopting it. The investigation uses 4.11.0.
 The main documentation currently advertises a 5.x preview, so API choices should
 follow the installed stable version's declarations and documentation.
 
-The pilot adds it as a development dependency within the existing
+The suite uses it as a development dependency within the
 `test/*.test.ts` files. Existing compilation, test, coverage and Stryker discovery
 already select those files; no replacement runner or workflow is needed.
-Use 1,000 runs for pure properties and 100 signed integration cases, with
+Use 1,000 runs for inexpensive properties, 100 signed integration cases and
+200 modeled request-control sequences, with
 explicit examples preserving important input combinations.
 
 Use explicit reproducible seeds for ordinary CI and especially Stryker's test
@@ -60,14 +65,17 @@ case; fixed clocks and deterministic generator inputs make replay reliable.
 Signature key randomness is acceptable only where results do not depend on the
 particular key bytes. Keep network access stubbed and avoid snapshotting messages.
 
-## Validation and future expansion
+## Validation
 
 Keep the pilot understandable, with ordinary suite overhead
 within roughly one second locally, reproducible failures from seed/path, and
 sensitivity to deliberately broken behavior without timing flakiness. Run `npm test`,
 `npm run check`, coverage and focused mutation checks for changed source targets
-before a pilot PR. Compare equivalent mutations, unresolved survivors and
+before a PR. Compare equivalent mutations, unresolved survivors and
 NoCoverage separately; do not count timeouts as additional kills.
+
+Run coverage and mutation checks sequentially: both put substantial load on
+the test runner, and concurrent runs can invalidate watchdog observations.
 
 Handwritten generated loops would avoid a dependency but require maintaining
 shrinking and replay. General fuzzing is better suited to sustained malformed
@@ -89,11 +97,51 @@ deduplication examples become one spelling property; mapped-address checks and
 mixed-list rejection also become properties. Independent IP range endpoints,
 malformed inputs, trust-order checks and cancellation regressions remain.
 
-This reduces the suite by six named cases while expanding its input coverage.
+The initial pilot reduced the suite by six named cases while expanding its input coverage.
 A fixed seed and explicit examples make these replacements repeatable during
 mutation testing. Pure properties use 1,000 trials; signed verification uses
 100 to bound cryptographic work. These generators are scoped to the supported
 invariants rather than arbitrary token fuzzing or cancellation scheduling.
+
+## Expansion across the library
+
+The pilot is extended with the following properties. These are additions to
+the independent known-answer vectors, policy matrices and regression examples.
+
+| Modules                         | Invariant                                                                                                                                             |                        Runs |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------: |
+| `hash.ts`                       | Generated UTF-16 text has the same digest as its UTF-8 bytes; binary data and SHA aliases agree with the standard crypto API.                         |                       1,000 |
+| `security-text.ts`              | All bounded UTF-16 strings follow the ASCII control/whitespace policy, including lone surrogates.                                                     |                       1,000 |
+| `result.ts`                     | JSON-compatible error causes have stable serialization; Error messages are preserved verbatim.                                                        |                       1,000 |
+| `jwk.ts`                        | Projection preserves generated public material and optional policy, drops unrelated extensions and leaves input unchanged.                            |                       1,000 |
+| `schemas.ts`                    | Public-key extensions survive validation, while any generated private parameter is rejected with its field path.                                      |                       1,000 |
+| `parse-token.ts`                | Generated signed claims and disclosures round-trip exactly; bounded unknown inputs return Results and corrupted compact segments return parse errors. | 100 signed; 1,000 malformed |
+| `preflight-key-binding.ts`      | Fresh signatures bind generated nonces; corrupt signatures and correctly signed incorrect hashes return their distinct key-binding errors.            |                         100 |
+| `verify-dns-delegation.ts`      | Arbitrary chunk boundaries preserve one delegation; two separate records remain ambiguous.                                                            |                         100 |
+| `verify-issuer-signature.ts`    | Key-set permutations preserve verification with and without `kid`; removing the real signing key rejects the signature.                               |                         100 |
+| `request-control.ts`            | Generated bursts and later events follow a settlement/interruption model, release timers/listeners, and preserve the final result.                    |                         200 |
+| `verified-email.ts`, `index.ts` | Verification through the public barrel preserves generated signed extension claims in the final verified output.                                      |   Existing 100 signed cases |
+
+Shared arbitraries bound UTF-16 strings to 120 code units, JSON to depth three,
+DNS labels to 20 ASCII letters and structural key coordinates to 64 bytes.
+Structural schema generators deliberately do not generate signing keys; crypto
+properties use the shared real token fixtures. Compare extension values after
+JSON serialization because token claims travel through JSON, including number
+normalization. Fixed vectors remain independent checks on these relations.
+
+The request model delivers a generated prefix of resolve, reject, abort and
+deadline events before observing settlement, then delivers the remaining events
+after cleanup. Abort wins over an observable deadline; either interruption wins
+over a settlement in the same burst. Otherwise the first settlement wins. A
+controlled clock and recorded timers avoid random sleeps. This is a bounded
+event model, not exhaustive exploration of JavaScript scheduling. Real watchdogs
+bound broken operations; cleanup runs even when a generated assertion fails.
+
+Two fixed parser-success cases and one fixed DNS chunk-success case are subsumed
+by the expanded properties, with their input shapes retained as explicit
+examples. No additional cancellation, trust-order or protocol rejection
+regressions are removed. The complete set contains sixteen properties across
+the runtime modules; compile-time public-type tests remain example based.
 
 ## References
 
@@ -107,3 +155,21 @@ invariants rather than arbitrary token fuzzing or cancellation scheduling.
 Investigation scripts, measurements and the detailed report remain local under
 `mutation/property-based-investigation/`, following the repository's policy for
 agent reports and generated results.
+
+## Async property reporting
+
+The public verification property lives in `test/verify-token.property.test.ts`,
+with DNS and HTTP setup shared through `test/helpers/verification-fixture.ts`.
+The ordinary trust-order test also bounds verification with the shared watchdog.
+An empty-race mutation can otherwise leave that operation pending after a
+property already failed. The TAP parser waits for a following record or stream
+end before finalizing the failure, so a pending next test can turn a real
+assertion failure into a mutation timeout. Isolating the async property and
+bounding the trust-order operation lets Stryker record a kill. This preserves
+normal fast-check shrinking, input budgets and the actual assertions.
+
+The existing one-millisecond DNS timeout regression holds its controlled clock
+until the resolver starts, then advances past the deadline. This preserves the
+pending-lookup timeout assertions while preventing CPU load from consuming the
+budget before the callback runs. The real timer and fixture watchdog still
+bound the operation; no timing assertion is weakened.

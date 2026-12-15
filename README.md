@@ -392,9 +392,11 @@ Run the unit tests:
 npm test
 ```
 
-The suite includes property based tests using `fast-check` for address safety,
-token timing and verification with generated claims. They use a fixed seed so
-CI and mutation runs exercise the same inputs. To explore a different seed:
+The suite includes property based tests using `fast-check` for parsing, schemas,
+hashing, keys, address safety, DNS delegation and signed-token verification.
+Generated event sequences also check cancellation and deadline handling. The
+tests use a fixed seed so CI and mutation runs exercise the same inputs. To
+explore a different seed:
 
 ```sh
 PBT_SEED=42 npm test

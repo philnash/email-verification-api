@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import fc from "fast-check";
+import { propertyParameters } from "./helpers/property-testing.js";
+import { jsonValue, utf16Text } from "./helpers/property-arbitraries.js";
 import {
   err,
   errorCause,
@@ -11,6 +14,19 @@ import {
   VerificationStageSchema,
 } from "../src/result.js";
 import type { VerificationError } from "../src/result.js";
+
+void it("normalizes generated JSON causes and preserves Error messages verbatim", () => {
+  fc.assert(
+    fc.property(jsonValue, utf16Text, (value, message) => {
+      assert.equal(
+        errorCause(value),
+        typeof value === "string" ? value : JSON.stringify(value),
+      );
+      assert.equal(errorCause(new Error(message)), message);
+    }),
+    propertyParameters,
+  );
+});
 
 void describe("Result", () => {
   void it("constructs and narrows success", () => {

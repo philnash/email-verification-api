@@ -1,35 +1,97 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
+import fc from "fast-check";
+import { propertyParameters } from "./helpers/property-testing.js";
+import {
+  dnsLabel,
+  jsonValue,
+  utf16Text,
+} from "./helpers/property-arbitraries.js";
 import { Disclosure } from "@sd-jwt/core";
 import { parseToken } from "../src/parse-token.js";
 import { createTokenFixture } from "./helpers/token-fixture.js";
 
 type JsonObject = Record<string, unknown>;
 
+void it("round-trips generated signed claims, disclosures and extension values", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      dnsLabel,
+      dnsLabel,
+      jsonValue,
+      fc.boolean(),
+      async (localPart, nonce, extension, discloseEmail) => {
+        const fixture = await createTokenFixture({
+          email: `${localPart}@example.com`,
+          nonce,
+          discloseEmail,
+        });
+        const rebuilt = await fixture.rebuildToken({
+          evtPayload: { ...fixture.evtPayload, example_extension: extension },
+        });
+        const parsed = await parseToken(rebuilt.token);
+        assert.equal(parsed.ok, true);
+        assert.equal(parsed.value.evt.claims.email, fixture.email);
+        assert.equal(parsed.value.kb.claims.nonce, nonce);
+        assert.equal(
+          JSON.stringify(parsed.value.evt.claims["example_extension"]),
+          JSON.stringify(extension),
+        );
+        assert.equal(parsed.value.token, rebuilt.token);
+        assert.equal(parsed.value.presentation, rebuilt.presentation);
+        assert.equal(parsed.value.evt.compact, rebuilt.evt);
+        assert.equal(parsed.value.kb.compact, rebuilt.kb);
+        assert.equal(parsed.value.disclosures.length, discloseEmail ? 1 : 0);
+        assert.deepEqual(
+          parsed.value.disclosures,
+          rebuilt.presentation.split("~").slice(1, -1),
+        );
+      },
+    ),
+    {
+      ...propertyParameters,
+      numRuns: 100,
+      examples: [
+        ["user", "example-nonce", null, false],
+        ["user", "example-nonce", null, true],
+      ],
+    },
+  );
+});
+
+void it("contains bounded unknown parser inputs and rejects corrupt compact segments", async () => {
+  const fixture = await createTokenFixture();
+  await fc.assert(
+    fc.asyncProperty(
+      fc.oneof(jsonValue, utf16Text),
+      fc.boolean(),
+      fc.integer({ min: 0, max: 2 }),
+      fc.constantFrom("", "!"),
+      async (input, corruptEvt, index, invalidSegment) => {
+        const unknownResult = await parseToken(input);
+        assert.equal(typeof unknownResult.ok, "boolean");
+        if (!unknownResult.ok) {
+          assert.equal(unknownResult.error.stage, "parse");
+          assert.ok(
+            ["TOKEN_MALFORMED", "DISCLOSURE_INVALID"].includes(
+              unknownResult.error.code,
+            ),
+          );
+        }
+        const parts = (corruptEvt ? fixture.evt : fixture.kb).split(".");
+        parts[index] = invalidSegment;
+        const token = corruptEvt
+          ? `${parts.join(".")}~${fixture.kb}`
+          : `${fixture.presentation}${parts.join(".")}`;
+        assertParseError(await parseToken(token), "TOKEN_MALFORMED");
+      },
+    ),
+    propertyParameters,
+  );
+});
+
 void describe("parseToken", () => {
-  void it("parses a direct email EVT+KB token", async () => {
-    const fixture = await createTokenFixture();
-    const result = await parseToken(fixture.token);
-
-    assert.equal(result.ok, true);
-    assert.equal(result.value.evt.claims.email, "user@example.com");
-    assert.deepEqual(result.value.disclosures, []);
-    assert.equal(result.value.presentation, fixture.presentation);
-  });
-
-  void it("resolves a selectively disclosed email", async () => {
-    const fixture = await createTokenFixture({ discloseEmail: true });
-    const result = await parseToken(fixture.token);
-
-    assert.equal(result.ok, true);
-    assert.equal(result.value.evt.claims.email, "user@example.com");
-    assert.deepEqual(result.value.disclosures, [
-      fixture.presentation.split("~")[1],
-    ]);
-    assert.equal(result.value.presentation, fixture.presentation);
-  });
-
   void it("parses an EVT without kid", async () => {
     const fixture = await createTokenFixture({ includeEvtKid: false });
 
