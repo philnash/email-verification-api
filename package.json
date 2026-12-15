@@ -2,6 +2,25 @@
   "name": "email-verification-api",
   "version": "0.3.0",
   "description": "Verify Email Verification Protocol EVT+KB tokens",
+  "keywords": [
+    "email",
+    "email-verification",
+    "email-verification-protocol",
+    "evt",
+    "sd-jwt",
+    "jwt",
+    "key-binding",
+    "dns"
+  ],
+  "author": "Phil Nash <philnash@gmail.com> (https://philna.sh/)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/philnash/email-verification-api.git"
+  },
+  "homepage": "https://github.com/philnash/email-verification-api#readme",
+  "bugs": {
+    "url": "https://github.com/philnash/email-verification-api/issues"
+  },
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -9,13 +28,14 @@
   },
   "files": [
     "dist",
+    "src",
     "README.md",
     "LICENSE"
   ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "default": "./dist/index.js"
     }
   },
   "types": "./dist/index.d.ts",

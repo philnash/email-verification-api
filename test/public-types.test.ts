@@ -102,6 +102,11 @@ const publicFunctions = [
   verifyIssuerSignature,
 ];
 
+// Marks values that exist only to be type-checked as used.
+function compileOnly(...values: unknown[]): void {
+  assert.ok(values.length > 0);
+}
+
 async function compilePublicApi(input: VerifyEmailTokenInput): Promise<void> {
   const controller = new AbortController();
   const externalRequestTimeouts: ExternalRequestTimeouts = {
@@ -126,23 +131,19 @@ async function compilePublicApi(input: VerifyEmailTokenInput): Promise<void> {
     address: "8.8.8.8",
     family: 4,
   };
-  void inputWithResolver;
-  void resolvedAddress;
-  void abortedCode;
-  void timeoutCode;
+  compileOnly(inputWithResolver, resolvedAddress, abortedCode, timeoutCode);
   const result = await verifyEmailToken(controlledInput);
   if (result.ok) {
     const email: string = result.value.email;
     const issuer: string = result.value.issuer;
     // @ts-expect-error A successful Result has no error branch.
-    void result.error;
-    void email;
-    void issuer;
+    compileOnly(result.error);
+    compileOnly(email, issuer);
   } else {
     const code: VerificationErrorCode = result.error.code;
     // @ts-expect-error A failed Result has no value branch.
-    void result.value;
-    void code;
+    compileOnly(result.value);
+    compileOnly(code);
   }
 }
 
@@ -210,8 +211,8 @@ void describe("public API", () => {
     assert.equal(publicApi.verifyKeyBinding, undefined);
     // @ts-expect-error The pre-v1 final key-binding schema was replaced by preflight.
     assert.equal(publicApi.KeyBindingVerifiedTokenSchema, undefined);
-    void compilePublicApi;
-    void rejectIncompleteInputAtCompileTime;
-    void acceptPublicTypes;
+    assert.equal(typeof compilePublicApi, "function");
+    assert.equal(typeof rejectIncompleteInputAtCompileTime, "function");
+    assert.equal(typeof acceptPublicTypes, "function");
   });
 });
