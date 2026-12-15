@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import crypto, { createHash } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
 import { describe, it } from "node:test";
+import fc from "fast-check";
+import { propertyParameters } from "./helpers/property-testing.js";
+import { dnsLabel } from "./helpers/property-arbitraries.js";
 import { generateKeyPair } from "jose";
 import { parseToken } from "../src/parse-token.js";
 import { preflightKeyBinding } from "../src/preflight-key-binding.js";
@@ -18,6 +21,62 @@ import {
 
 const nowEpochSeconds = 1_800_000_000;
 type TokenFixture = Awaited<ReturnType<typeof createTokenFixture>>;
+
+void it("binds generated nonces and presentations to the exact holder signature and hash", async () => {
+  const fixture = await createTokenFixture();
+  await fc.assert(
+    fc.asyncProperty(
+      dnsLabel,
+      fc.constantFrom("signature", "hash"),
+      async (nonce, corruption) => {
+        const presentation = fixture.presentation;
+        const payload = {
+          aud: fixture.audience,
+          nonce,
+          iat: fixture.kbIssuedAt,
+          sd_hash: createHash("sha256")
+            .update(presentation)
+            .digest("base64url"),
+        };
+        const valid = await fixture.rebuildToken({ kbPayload: payload });
+        const expected = await createExpectedValuesToken(valid.token, {
+          ...fixture,
+          nonce,
+        });
+        const success = await preflightKeyBinding({ token: expected });
+        assert.equal(success.ok, true);
+        const signature = valid.kb.split(".")[2];
+        assert.ok(signature);
+        const broken =
+          corruption === "hash"
+            ? await fixture.rebuildToken({
+                kbPayload: {
+                  ...payload,
+                  sd_hash: createHash("sha256")
+                    .update(presentation + nonce)
+                    .digest("base64url"),
+                },
+              })
+            : {
+                token:
+                  valid.presentation +
+                  replaceCompactPart(valid.kb, 2, mutateSignature(signature)),
+              };
+        const result = await preflightKeyBinding({
+          token: await createExpectedValuesToken(broken.token, {
+            ...fixture,
+            nonce,
+          }),
+        });
+        assertVerificationError(
+          result,
+          corruption === "hash" ? "SD_HASH_MISMATCH" : "KB_SIGNATURE_INVALID",
+        );
+      },
+    ),
+    { ...propertyParameters, numRuns: 100 },
+  );
+});
 
 async function createExpectedValuesToken(
   compactToken: string,

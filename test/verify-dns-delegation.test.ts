@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import fc from "fast-check";
+import { propertyParameters } from "./helpers/property-testing.js";
+import { dnsLabel } from "./helpers/property-arbitraries.js";
 import { parseToken } from "../src/parse-token.js";
 import type { KeyBindingPreflightToken } from "../src/schemas.js";
 import { preflightKeyBinding } from "../src/preflight-key-binding.js";
@@ -20,6 +23,48 @@ import {
 } from "./helpers/token-fixture.js";
 
 const nowEpochSeconds = 1_800_000_000;
+
+void it("joins generated TXT partitions while keeping separate records ambiguous", async () => {
+  const preflight = await createPreflightToken();
+  await fc.assert(
+    fc.asyncProperty(
+      dnsLabel,
+      fc.array(fc.nat({ max: 100 }), { maxLength: 20 }),
+      async (label, cuts) => {
+        const hostname = `${label}.example.com`;
+        const fixture = await createPreflightToken({
+          issuer: `https://${hostname}`,
+        });
+        const content = `iss=${hostname}`;
+        const boundaries = [
+          0,
+          ...cuts
+            .map((cut) => cut % (content.length + 1))
+            .sort((a, b) => a - b),
+          content.length,
+        ];
+        const chunks = boundaries
+          .slice(1)
+          .map((end, index) => content.slice(boundaries[index], end));
+        const resolver = createResolveTxtFixture([chunks]);
+        const result = await verifyDnsDelegation({
+          token: fixture,
+          resolveTxt: resolver.resolveTxt,
+        });
+        assert.equal(result.ok, true);
+        assert.equal(result.value.issuer, hostname);
+        assert.deepEqual(result.value.token, fixture);
+        assert.deepEqual(resolver.calls, ["_email-verification.example.com"]);
+        const ambiguous = await verifyDnsDelegation({
+          token: preflight,
+          resolveTxt: createResolveTxtFixture([chunks, chunks]).resolveTxt,
+        });
+        assertDnsError(ambiguous, "DNS_DELEGATION_AMBIGUOUS", "absent");
+      },
+    ),
+    { ...propertyParameters, numRuns: 100, examples: [["accounts", [13]]] },
+  );
+});
 
 async function createPreflightToken(
   options: TokenFixtureOptions = {},
@@ -59,23 +104,6 @@ function assertDnsError(
 }
 
 void describe("verifyDnsDelegation", () => {
-  void it("joins TXT chunks and verifies the sole issuer", async () => {
-    const validated = await createPreflightToken();
-    const resolver = createResolveTxtFixture([
-      ["iss=accounts.", "example.com"],
-    ]);
-
-    const result = await verifyDnsDelegation({
-      token: validated,
-      resolveTxt: resolver.resolveTxt,
-    });
-
-    assert.equal(result.ok, true);
-    assert.deepEqual(resolver.calls, ["_email-verification.example.com"]);
-    assert.equal(result.value.issuer, "accounts.example.com");
-    assert.deepEqual(result.value.token, validated);
-  });
-
   void it("accepts hostname and strict HTTPS issuer forms", async () => {
     const cases = [
       {
@@ -142,8 +170,12 @@ void describe("verifyDnsDelegation", () => {
     assert.equal(result.ok, true);
   });
 
-  void it("times out TXT resolution without starting later work", async () => {
+  void it("times out TXT resolution without starting later work", async (testContext) => {
     const validated = await createPreflightToken();
+    // Hold time until the callback starts; CPU load must not consume the
+    // one-millisecond budget before this test reaches the pending lookup.
+    let clock = 0;
+    testContext.mock.method(performance, "now", () => clock);
     const deferreds: {
       cleanup(): void;
       fallbackReached(): boolean;
@@ -159,6 +191,7 @@ void describe("verifyDnsDelegation", () => {
         token: validated,
         timeoutMs: 1,
         resolveTxt: () => {
+          clock = 2;
           markLookupStarted();
           const deferred = boundedDeferred([["iss=accounts.example.com"]], 250);
           deferreds.push(deferred);

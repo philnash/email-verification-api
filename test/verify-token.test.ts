@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { resolveTxt as defaultResolveTxt } from "node:dns/promises";
 import { describe, it } from "node:test";
 import { generateKeyPair } from "jose";
-import { parseToken } from "../src/parse-token.js";
 import type {
   Result,
   VerificationErrorCode,
@@ -12,7 +11,7 @@ import {
   VerifyEmailTokenInputSchema,
   type VerifiedEmail,
 } from "../src/schemas.js";
-import { verifyEmailToken } from "../src/verify-token.js";
+import { verifyEmailToken } from "../src/index.js";
 import { assertVerificationError } from "./helpers/assert-result.js";
 import {
   boundedDeferred,
@@ -21,75 +20,18 @@ import {
 } from "./helpers/bounded-deferred.js";
 import { createFetchFixture } from "./helpers/network-fixture.js";
 import { createTokenFixture } from "./helpers/token-fixture.js";
+import {
+  metadataUrl,
+  jwksUrl,
+  publicResolveHost,
+  jsonResponse,
+  metadata,
+  validRoutes,
+  validInput,
+} from "./helpers/verification-fixture.js";
 
 const nowEpochSeconds = 1_800_000_000;
-const metadataUrl =
-  "https://accounts.example.com/.well-known/email-verification";
-const jwksUrl = "https://keys.accounts.example.com/email-verification/jwks";
 const normalizationAcceptedAsciiControls = ["\t", "\r", "\n"];
-
-function publicResolveHost(): Promise<
-  readonly { address: string; family: 4 | 6 }[]
-> {
-  return Promise.resolve([{ address: "8.8.8.8", family: 4 }]);
-}
-
-type TokenFixture = Awaited<ReturnType<typeof createTokenFixture>>;
-
-function jsonResponse(value: unknown, status = 200): Response {
-  return new Response(JSON.stringify(value), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
-
-function metadata(overrides: Record<string, unknown> = {}) {
-  return {
-    issuer: "https://accounts.example.com",
-    issuance_endpoint: "https://accounts.example.com/email-verification/issue",
-    jwks_uri: jwksUrl,
-    signing_alg_values_supported: ["EdDSA"],
-    ...overrides,
-  };
-}
-
-function validRoutes(fixture: TokenFixture) {
-  return {
-    [metadataUrl]: () => jsonResponse(metadata()),
-    [jwksUrl]: () => jsonResponse({ keys: [fixture.issuerPublicJwk] }),
-  };
-}
-
-function validInput(
-  fixture: TokenFixture,
-  overrides: Record<string, unknown> = {},
-) {
-  const network = createFetchFixture(validRoutes(fixture));
-  const dnsCalls: string[] = [];
-  const hostCalls: string[] = [];
-  return {
-    input: {
-      token: fixture.token,
-      nonce: fixture.nonce,
-      email: fixture.email,
-      audience: fixture.audience,
-      now: () => nowEpochSeconds * 1_000,
-      resolveTxt: (hostname: string) => {
-        dnsCalls.push(hostname);
-        return Promise.resolve([["iss=accounts.example.com"]]);
-      },
-      resolveHost: (hostname: string) => {
-        hostCalls.push(hostname);
-        return publicResolveHost();
-      },
-      fetch: network.fetch,
-      ...overrides,
-    },
-    dnsCalls,
-    hostCalls,
-    fetchCalls: network.calls,
-  };
-}
 
 function assertFailure(
   result: Result<VerifiedEmail>,
@@ -130,66 +72,39 @@ function mutateSignature(compact: string): string {
 }
 
 void describe("verifyEmailToken", () => {
-  for (const discloseEmail of [false, true]) {
-    for (const includeEvtKid of [true, false]) {
-      void it(`verifies a ${discloseEmail ? "selectively disclosed" : "direct"} email token ${includeEvtKid ? "with" : "without"} kid end to end`, async () => {
-        const fixture = await createTokenFixture({
-          discloseEmail,
-          includeEvtKid,
-        });
-        const { input, dnsCalls, fetchCalls } = validInput(fixture);
-        const parsed = await parseToken(fixture.token);
-        assert.equal(parsed.ok, true);
-
-        const result = await withinWatchdog(verifyEmailToken(input), 1_000);
-
-        assert.equal(result.ok, true);
-        assert.deepEqual(result.value, {
-          email: "user@example.com",
-          issuer: "accounts.example.com",
-          audience: "https://rp.example.com",
-          issuedAt: {
-            evt: fixture.evtIssuedAt,
-            keyBinding: fixture.kbIssuedAt,
-          },
-          claims: parsed.value.evt.claims,
-        });
-        assert.deepEqual(dnsCalls, ["_email-verification.example.com"]);
-        assert.deepEqual(fetchCalls, [metadataUrl, jwksUrl]);
-      });
-    }
-  }
-
   void it("calls DNS, metadata, and JWKS in protocol trust order", async () => {
     const fixture = await createTokenFixture();
     const events: string[] = [];
     const network = createFetchFixture(validRoutes(fixture));
 
-    const result = await verifyEmailToken({
-      token: fixture.token,
-      nonce: fixture.nonce,
-      email: fixture.email,
-      audience: fixture.audience,
-      now: () => nowEpochSeconds * 1_000,
-      resolveTxt: (hostname) => {
-        events.push(hostname);
-        return Promise.resolve([["iss=accounts.example.com"]]);
-      },
-      resolveHost: (hostname) => {
-        events.push(`resolve:${hostname}`);
-        return publicResolveHost();
-      },
-      fetch: async (input) => {
-        const url =
-          typeof input === "string"
-            ? input
-            : input instanceof URL
-              ? input.href
-              : input.url;
-        events.push(url);
-        return network.fetch(input);
-      },
-    });
+    const result = await withinWatchdog(
+      verifyEmailToken({
+        token: fixture.token,
+        nonce: fixture.nonce,
+        email: fixture.email,
+        audience: fixture.audience,
+        now: () => nowEpochSeconds * 1_000,
+        resolveTxt: (hostname) => {
+          events.push(hostname);
+          return Promise.resolve([["iss=accounts.example.com"]]);
+        },
+        resolveHost: (hostname) => {
+          events.push(`resolve:${hostname}`);
+          return publicResolveHost();
+        },
+        fetch: async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          events.push(url);
+          return network.fetch(input);
+        },
+      }),
+      1_000,
+    );
 
     assert.equal(result.ok, true);
     assert.deepEqual(events, [

@@ -392,6 +392,27 @@ Run the unit tests:
 npm test
 ```
 
+The suite includes property based tests using `fast-check` for parsing, schemas,
+hashing, keys, address safety, DNS delegation and signed-token verification.
+Generated event sequences also check cancellation and deadline handling. The
+tests use a fixed seed so CI and mutation runs exercise the same inputs. To
+explore a different seed:
+
+```sh
+PBT_SEED=42 npm test
+```
+
+Failures report a seed, shrink path and reduced counterexample. After compiling
+with `npm run test:compile`, replay one property by its test name, for example:
+
+```sh
+PBT_SEED=42 PBT_PATH='0:1' node --test --test-name-pattern='applies generated age' .test-dist/test/validate-expected-values.test.js
+```
+
+Replace the seed and path with those from the failure. Keep named boundary,
+protocol and regression tests alongside properties; turn discovered failures
+into explicit regressions. See the [testing design](docs/superpowers/specs/2026-12-15-property-based-testing.md).
+
 Coverage and mutation testing require Node.js 22.18 or newer within the Node 22
 line, or Node.js 24.11 or newer. The library and regular test suite continue to
 support Node.js 20.

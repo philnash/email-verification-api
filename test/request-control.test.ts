@@ -4,6 +4,10 @@ import {
   setTimeout as setRealTimeout,
 } from "node:timers";
 import { describe, it, type TestContext } from "node:test";
+import fc from "fast-check";
+import { propertyParameters } from "./helpers/property-testing.js";
+import { jsonValue } from "./helpers/property-arbitraries.js";
+import { boundedDeferred } from "./helpers/bounded-deferred.js";
 import {
   checkInterruption,
   createRequestControl,
@@ -15,6 +19,102 @@ import {
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const FALLBACK = Symbol("bounded pending fallback");
+
+void it("matches a model of generated settlement, abort and deadline event sequences", async (testContext) => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(fc.constantFrom("resolve", "reject", "abort", "deadline"), {
+        minLength: 1,
+        maxLength: 8,
+      }),
+      fc.nat({ max: 7 }),
+      fc.integer({ min: 1, max: 1000 }),
+      fc.integer({ min: 1, max: 1000 }),
+      jsonValue,
+      async (events, burstOffset, overallMs, operationMs, value) => {
+        let clock = 0;
+        const clockMock = mockClock(testContext, () => clock);
+        const timers = mockTimers(testContext);
+        const caller = new AbortController();
+        const observed = observeAbortSignal(testContext, caller.signal);
+        const pending = boundedDeferred<"resolve" | "reject">("resolve", 1000);
+        const started = deferred<AbortSignal>();
+        const cause = new Error("generated rejection");
+        const burstLength = 1 + (burstOffset % events.length);
+        const burst = events.slice(0, burstLength);
+        const firstSettlement = burst.find(
+          (event) => event === "resolve" || event === "reject",
+        );
+        const expected = burst.includes("abort")
+          ? { ok: false, interruption: "aborted" }
+          : burst.includes("deadline")
+            ? { ok: false, interruption: "timeout" }
+            : firstSettlement === "reject"
+              ? { ok: false, cause }
+              : { ok: true, value };
+        try {
+          const verification = runControlledOperation(
+            createRequestControl({
+              signal: caller.signal,
+              timeoutMs: overallMs,
+              startedAt: 0,
+            }),
+            operationMs,
+            (signal) => {
+              started.resolve(signal);
+              return pending.promise.then((settlement) => {
+                if (settlement === "reject") throw cause;
+                return value;
+              });
+            },
+          );
+          const operationSignal = await requireOperationStart(
+            started.promise,
+            verification,
+          );
+          const apply = (event: string) => {
+            if (event === "abort") caller.abort();
+            else if (event === "deadline") {
+              clock = Math.min(overallMs, operationMs);
+              timers.callbacks[0]?.();
+            } else pending.resolve(event === "reject" ? "reject" : "resolve");
+          };
+          burst.forEach(apply);
+          const result = await verification;
+          assert.deepEqual(result, expected);
+          assert.deepEqual(observed.registrations, ["abort"]);
+          assert.deepEqual(observed.removals, ["abort"]);
+          assert.deepEqual(timers.cleared, timers.handles);
+          const interrupted = "interruption" in expected;
+          assert.equal(operationSignal.aborted, interrupted);
+          // Deliver the remaining events after cleanup: settlement stays final.
+          events.slice(burstLength).forEach((event) => {
+            if (event === "deadline") clock = Math.min(overallMs, operationMs);
+            else apply(event);
+          });
+          assert.deepEqual(await verification, expected);
+          assert.equal(operationSignal.aborted, interrupted);
+        } finally {
+          pending.cleanup();
+          clockMock.mock.restore();
+          timers.setTimeoutMock.mock.restore();
+          timers.clearTimeoutMock.mock.restore();
+          testContext.mock.restoreAll();
+        }
+      },
+    ),
+    {
+      ...propertyParameters,
+      numRuns: 200,
+      examples: [
+        [["resolve", "abort"], 1, 10, 20, null],
+        [["reject", "deadline"], 1, 20, 10, null],
+        [["deadline", "abort"], 1, 10, 20, null],
+        [["resolve", "abort", "deadline"], 0, 10, 20, null],
+      ],
+    },
+  );
+});
 
 function runControlledOperation<T>(
   control: RequestControl,

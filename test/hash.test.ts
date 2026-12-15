@@ -1,6 +1,45 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
+import fc from "fast-check";
+import { propertyParameters } from "./helpers/property-testing.js";
+import { utf16Text } from "./helpers/property-arbitraries.js";
 import { hashFunction } from "../src/hash.js";
+import { createHash } from "node:crypto";
+
+void it("hashes generated UTF-16 text and bytes consistently across SHA aliases", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      utf16Text,
+      fc.uint8Array({ maxLength: 256 }),
+      fc.constantFrom(256, 384, 512),
+      async (text, bytes, bits) => {
+        const algorithm = `sha${String(bits)}`;
+        const alias = `SHA--${String(bits)}`;
+        const expected = createHash(algorithm)
+          .update(new TextEncoder().encode(text))
+          .digest();
+        assert.deepEqual(
+          Buffer.from(await hashFunction(text, alias)),
+          expected,
+        );
+        assert.deepEqual(
+          Buffer.from(
+            await hashFunction(
+              new TextEncoder().encode(text).buffer,
+              algorithm,
+            ),
+          ),
+          expected,
+        );
+        assert.deepEqual(
+          Buffer.from(await hashFunction(bytes.buffer, alias)),
+          createHash(algorithm).update(bytes).digest(),
+        );
+      },
+    ),
+    propertyParameters,
+  );
+});
 
 void it("hashes string and byte inputs to fixed SHA-256 digests", async () => {
   const expected =

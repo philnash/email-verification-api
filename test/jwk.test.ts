@@ -1,7 +1,39 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import fc from "fast-check";
+import { propertyParameters } from "./helpers/property-testing.js";
+import { jsonValue, publicJwk } from "./helpers/property-arbitraries.js";
 import { isAlgorithmCompatibleJwk, toJoseJwk } from "../src/jwk.js";
 import { PublicJwkSchema, type PublicJwk } from "../src/schemas.js";
+
+void it("projects generated public keys without extensions or input mutation", () => {
+  fc.assert(
+    fc.property(
+      publicJwk,
+      jsonValue,
+      fc.boolean(),
+      (material, extension, withPolicy) => {
+        const policy = withPolicy
+          ? {
+              kid: "generated-key",
+              use: "sig",
+              key_ops: ["verify"],
+              ext: false,
+            }
+          : {};
+        const input = PublicJwkSchema.parse({
+          ...material,
+          ...policy,
+          example_extension: extension,
+        });
+        const before = structuredClone(input);
+        assert.deepEqual(toJoseJwk(input), { ...material, ...policy });
+        assert.deepEqual(input, before);
+      },
+    ),
+    propertyParameters,
+  );
+});
 
 const rsa = PublicJwkSchema.parse({ kty: "RSA", n: "AQ", e: "AQAB" });
 const p256 = PublicJwkSchema.parse({

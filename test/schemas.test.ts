@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import dns from "node:dns/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { describe, it } from "node:test";
+import fc from "fast-check";
+import { propertyParameters } from "./helpers/property-testing.js";
+import { jsonValue, publicJwk } from "./helpers/property-arbitraries.js";
 import {
   DnsVerifiedTokenSchema,
   DisclosureTupleSchema,
@@ -26,6 +29,31 @@ import {
   VerifiedEmailSchema,
 } from "../src/index.js";
 import { normalizeDefaultLookupAddresses } from "../src/schemas.js";
+
+void it("preserves generated JWK extensions but rejects private parameters regardless of value", () => {
+  fc.assert(
+    fc.property(
+      publicJwk,
+      jsonValue,
+      fc.constantFrom("d", "dp", "dq", "k", "oth", "p", "priv", "q", "qi"),
+      (material, extension, privateParameter) => {
+        const valid = { ...material, example_extension: extension };
+        assert.deepEqual(PublicJwkSchema.parse(valid), valid);
+        const invalid = PublicJwkSchema.safeParse({
+          ...valid,
+          [privateParameter]: extension,
+        });
+        assert.equal(invalid.success, false);
+        assert.ok(
+          invalid.error.issues.some(
+            (issue) => issue.path[0] === privateParameter,
+          ),
+        );
+      },
+    ),
+    propertyParameters,
+  );
+});
 
 const publicOkpJwk = {
   kty: "OKP",
