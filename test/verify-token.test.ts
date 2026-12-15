@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { resolveTxt as defaultResolveTxt } from "node:dns/promises";
 import { describe, it } from "node:test";
+import fc from "fast-check";
+import { propertyParameters } from "./helpers/property-testing.js";
 import { generateKeyPair } from "jose";
 import { parseToken } from "../src/parse-token.js";
 import type {
@@ -130,35 +132,72 @@ function mutateSignature(compact: string): string {
 }
 
 void describe("verifyEmailToken", () => {
-  for (const discloseEmail of [false, true]) {
-    for (const includeEvtKid of [true, false]) {
-      void it(`verifies a ${discloseEmail ? "selectively disclosed" : "direct"} email token ${includeEvtKid ? "with" : "without"} kid end to end`, async () => {
-        const fixture = await createTokenFixture({
-          discloseEmail,
-          includeEvtKid,
-        });
-        const { input, dnsCalls, fetchCalls } = validInput(fixture);
-        const parsed = await parseToken(fixture.token);
-        assert.equal(parsed.ok, true);
-
-        const result = await withinWatchdog(verifyEmailToken(input), 1_000);
-
-        assert.equal(result.ok, true);
-        assert.deepEqual(result.value, {
-          email: "user@example.com",
-          issuer: "accounts.example.com",
-          audience: "https://rp.example.com",
-          issuedAt: {
-            evt: fixture.evtIssuedAt,
-            keyBinding: fixture.kbIssuedAt,
-          },
-          claims: parsed.value.evt.claims,
-        });
-        assert.deepEqual(dnsCalls, ["_email-verification.example.com"]);
-        assert.deepEqual(fetchCalls, [metadataUrl, jwksUrl]);
-      });
-    }
-  }
+  void it("verifies generated claims and rejects a different nonce before network access", async () => {
+    const label = fc
+      .array(
+        fc
+          .integer({ min: 97, max: 122 })
+          .map((code) => String.fromCharCode(code)),
+        {
+          minLength: 1,
+          maxLength: 20,
+        },
+      )
+      .map((characters) => characters.join(""));
+    await fc.assert(
+      fc.asyncProperty(
+        label,
+        label,
+        fc.boolean(),
+        fc.boolean(),
+        async (localPart, nonce, discloseEmail, includeEvtKid) => {
+          const fixture = await createTokenFixture({
+            email: `${localPart}@example.com`,
+            nonce,
+            discloseEmail,
+            includeEvtKid,
+          });
+          const { input, dnsCalls, fetchCalls } = validInput(fixture);
+          const parsed = await parseToken(fixture.token);
+          assert.equal(parsed.ok, true);
+          const result = await withinWatchdog(verifyEmailToken(input), 1_000);
+          assert.equal(result.ok, true);
+          assert.deepEqual(result.value, {
+            email: fixture.email,
+            issuer: "accounts.example.com",
+            audience: fixture.audience,
+            issuedAt: {
+              evt: fixture.evtIssuedAt,
+              keyBinding: fixture.kbIssuedAt,
+            },
+            claims: parsed.value.evt.claims,
+          });
+          assert.deepEqual(dnsCalls, ["_email-verification.example.com"]);
+          assert.deepEqual(fetchCalls, [metadataUrl, jwksUrl]);
+          const replay = validInput(fixture, { nonce: `${nonce}-different` });
+          const failure = await withinWatchdog(
+            verifyEmailToken(replay.input),
+            1_000,
+          );
+          assertFailure(failure, "expected-values", "NONCE_MISMATCH");
+          assert.deepEqual(
+            [replay.dnsCalls, replay.hostCalls, replay.fetchCalls],
+            [[], [], []],
+          );
+        },
+      ),
+      {
+        ...propertyParameters,
+        numRuns: 100,
+        examples: [
+          ["user", "example-nonce", false, true],
+          ["user", "example-nonce", false, false],
+          ["user", "example-nonce", true, true],
+          ["user", "example-nonce", true, false],
+        ],
+      },
+    );
+  });
 
   void it("calls DNS, metadata, and JWKS in protocol trust order", async () => {
     const fixture = await createTokenFixture();

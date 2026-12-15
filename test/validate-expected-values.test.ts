@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import fc from "fast-check";
+import { propertyParameters } from "./helpers/property-testing.js";
 import { parseToken } from "../src/parse-token.js";
 import type { ParsedToken } from "../src/schemas.js";
 import { validateExpectedValues } from "../src/validate-expected-values.js";
@@ -545,31 +547,64 @@ void describe("validateExpectedValues", () => {
     assert.equal(result.value.clockToleranceSeconds, 5);
   });
 
-  void it("applies custom boundaries instead of the defaults", async () => {
+  void it("applies generated age and tolerance windows independently to both tokens", async () => {
     const fixture = await createParsedToken();
-    const token = withIssuedAt(fixture.parsed, "evt", nowEpochSeconds - 26);
-    const result = validateExpectedValues({
-      ...expectedInput(fixture),
-      token,
-      maxTokenAgeSeconds: 20,
-      clockToleranceSeconds: 5,
-    });
-
-    assertExpectedValuesError(result, "TOKEN_EXPIRED", "absent");
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 3600 }),
+        fc.integer({ min: 0, max: 300 }),
+        fc.constantFrom("evt" as const, "kb" as const),
+        fc.constantFrom("old" as const, "future" as const),
+        fc.constantFrom(-1, 0, 1),
+        (
+          maxTokenAgeSeconds,
+          clockToleranceSeconds,
+          target,
+          boundary,
+          delta,
+        ) => {
+          // These are the endpoints of the allowed issued-at interval.
+          const earliest =
+            nowEpochSeconds - maxTokenAgeSeconds - clockToleranceSeconds;
+          const latest = nowEpochSeconds + clockToleranceSeconds;
+          const issuedAt = (boundary === "old" ? earliest : latest) + delta;
+          const result = validateExpectedValues({
+            ...expectedInput(fixture),
+            token: withIssuedAt(fixture.parsed, target, issuedAt),
+            maxTokenAgeSeconds,
+            clockToleranceSeconds,
+          });
+          if (issuedAt >= earliest && issuedAt <= latest) {
+            assert.equal(result.ok, true);
+            assert.equal(result.value.maxTokenAgeSeconds, maxTokenAgeSeconds);
+            assert.equal(
+              result.value.clockToleranceSeconds,
+              clockToleranceSeconds,
+            );
+          } else {
+            assertExpectedValuesError(
+              result,
+              issuedAt < earliest ? "TOKEN_EXPIRED" : "TOKEN_NOT_YET_VALID",
+              "absent",
+            );
+            assert.equal(result.ok, false);
+            assert.ok(
+              result.error.message.includes(
+                target === "evt" ? "EVT" : "KB-JWT",
+              ),
+            );
+          }
+        },
+      ),
+      {
+        ...propertyParameters,
+        examples: [
+          [20, 5, "evt", "old", -1],
+          [20, 5, "kb", "future", 1],
+          [20, 5, "evt", "future", 1],
+          [0, 0, "kb", "old", 0],
+        ],
+      },
+    );
   });
-
-  for (const target of timestampTargets) {
-    void it(`applies the custom future boundary to the ${target.toUpperCase()} timestamp`, async () => {
-      const fixture = await createParsedToken();
-      const token = withIssuedAt(fixture.parsed, target, nowEpochSeconds + 6);
-      const result = validateExpectedValues({
-        ...expectedInput(fixture),
-        token,
-        maxTokenAgeSeconds: 20,
-        clockToleranceSeconds: 5,
-      });
-
-      assertExpectedValuesError(result, "TOKEN_NOT_YET_VALID", "absent");
-    });
-  }
 });

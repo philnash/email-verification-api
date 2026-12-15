@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { isIP } from "node:net";
 import { it } from "node:test";
+import fc from "fast-check";
+import { propertyParameters } from "./helpers/property-testing.js";
 import {
   isSafeNetworkHostname,
   validateResolvedAddresses,
@@ -140,23 +142,6 @@ void it("rejects malformed IPv4 spellings and mismatched families", () => {
   assertAddress("2001:4860:4860::8888", 4, false);
 });
 
-void it("accepts full, compressed, uppercase and embedded IPv4 global IPv6 addresses", () => {
-  for (const address of [
-    "2001:4860:4860::8888",
-    "2001:4860:4860:0:0:0:0:8888",
-    "2606:4700:4700:0:0:0:0:ABCD",
-    "2606:4700:4700::ABCD",
-    "2001:4860:4860:0:0:0:8.8.4.4",
-    "2001:4860::11.12.13.14",
-    "::ffff:8.8.8.8",
-    "::FFFF:8.8.4.4",
-    "::ffff:808:808",
-    "64:ff9b::808:808",
-    "64:ff9b::8.8.4.4",
-  ])
-    assertAddress(address, 6, true);
-});
-
 void it("enforces IPv6 policy range endpoints and neighbors", () => {
   const cases: readonly (readonly [string, boolean])[] = [
     ["::", false],
@@ -199,31 +184,56 @@ void it("enforces IPv6 policy range endpoints and neighbors", () => {
   for (const [address, allowed] of cases) assertAddress(address, 6, allowed);
 });
 
-void it("applies IPv4 policy to all octets of mapped and NAT64 addresses", () => {
-  for (const prefix of ["::ffff:", "64:ff9b::"]) {
-    for (const address of ["8.8.8.8", "192.0.0.9", "192.0.0.10", "203.1.113.1"])
-      assertAddress(`${prefix}${address}`, 6, true);
-    for (const address of [
-      "0.0.0.0",
-      "10.0.0.1",
-      "100.64.0.1",
-      "127.0.0.1",
-      "169.254.0.1",
-      "172.16.0.1",
-      "192.0.0.8",
-      "192.0.0.11",
-      "192.0.2.1",
-      "192.88.99.1",
-      "192.168.0.1",
-      "198.18.0.1",
-      "198.19.0.1",
-      "198.51.100.1",
-      "203.0.113.1",
-      "224.0.0.1",
-    ])
-      assertAddress(`${prefix}${address}`, 6, false);
-  }
-  assertAddress("64:ff9b::a00:1", 6, false);
+const octet = fc.integer({ min: 0, max: 255 });
+
+void it("applies IPv4 policy to equivalent mapped and NAT64 spellings", () => {
+  fc.assert(
+    fc.property(fc.tuple(octet, octet, octet, octet), (parts) => {
+      const address = parts.join(".");
+      const allowed = validateResolvedAddresses([{ address, family: 4 }]).ok;
+      const high = (parts[0] * 256 + parts[1]).toString(16);
+      const low = (parts[2] * 256 + parts[3]).toString(16);
+      for (const prefix of ["::ffff:", "64:ff9b::"]) {
+        const last = {
+          address: `${prefix}${high}:${low}`.toUpperCase(),
+          family: 6,
+        };
+        const result = validateResolvedAddresses([
+          { address: `${prefix}${address}`, family: 6 },
+          last,
+        ]);
+        assert.deepEqual(
+          result,
+          allowed ? { ok: true, value: [last] } : { ok: false },
+        );
+      }
+    }),
+    {
+      ...propertyParameters,
+      examples: [
+        [[8, 8, 8, 8]],
+        [[192, 0, 0, 9]],
+        [[192, 0, 0, 10]],
+        [[203, 1, 113, 1]],
+        [[0, 0, 0, 0]],
+        [[10, 0, 0, 1]],
+        [[100, 64, 0, 1]],
+        [[127, 0, 0, 1]],
+        [[169, 254, 0, 1]],
+        [[172, 16, 0, 1]],
+        [[192, 0, 0, 8]],
+        [[192, 0, 0, 11]],
+        [[192, 0, 2, 1]],
+        [[192, 88, 99, 1]],
+        [[192, 168, 0, 1]],
+        [[198, 18, 0, 1]],
+        [[198, 19, 0, 1]],
+        [[198, 51, 100, 1]],
+        [[203, 0, 113, 1]],
+        [[224, 0, 0, 1]],
+      ],
+    },
+  );
 });
 
 void it("rejects malformed IPv6 spellings and independently rejects accepted zone IDs", () => {
@@ -295,30 +305,59 @@ void it("accepts 1 and 20 records and rejects 21 before deduplication", () => {
   );
 });
 
-void it("rejects mixed safe and unsafe address lists in either order", () => {
-  const safe = { address: "8.8.8.8", family: 4 };
-  const unsafe = { address: "::1", family: 6 };
-  assert.deepEqual(validateResolvedAddresses([safe, unsafe]), { ok: false });
-  assert.deepEqual(validateResolvedAddresses([unsafe, safe]), { ok: false });
-});
-
-void it("deduplicates equivalent IPv6 spellings and retains the last supplied record", () => {
-  assert.deepEqual(
-    validateResolvedAddresses([
-      { address: "2001:4860:4860::8888", family: 6 },
-      { address: "2001:4860:4860:0:0:0:0:8888", family: 6 },
-    ]),
+void it("rejects a private address inserted anywhere in a safe list", () => {
+  fc.assert(
+    fc.property(
+      fc.array(octet, { minLength: 1, maxLength: 19 }),
+      fc.tuple(octet, octet, octet),
+      fc.nat({ max: 19 }),
+      fc.constantFrom(4, 6),
+      (suffixes, privateParts, position, family) => {
+        const safe = suffixes.map((suffix) => ({
+          address: `8.8.8.${String(suffix)}`,
+          family: 4,
+        }));
+        assert.equal(validateResolvedAddresses(safe).ok, true);
+        const address = family === 4 ? `10.${privateParts.join(".")}` : "::1";
+        safe.splice(position % (safe.length + 1), 0, { address, family });
+        assert.deepEqual(validateResolvedAddresses(safe), { ok: false });
+      },
+    ),
     {
-      ok: true,
-      value: [{ address: "2001:4860:4860:0:0:0:0:8888", family: 6 }],
+      ...propertyParameters,
+      examples: [
+        [[8], [0, 0, 1], 0, 6],
+        [[8], [0, 0, 1], 1, 6],
+      ],
     },
   );
-  assert.deepEqual(
-    validateResolvedAddresses([
-      { address: "::FFFF:8.8.8.8", family: 6 },
-      { address: "::ffff:808:808", family: 6 },
-    ]),
-    { ok: true, value: [{ address: "::ffff:808:808", family: 6 }] },
+});
+
+void it("accepts equivalent global IPv6 spellings and retains the last record", () => {
+  fc.assert(
+    fc.property(
+      fc.integer({ min: 0, max: 65535 }),
+      fc.tuple(octet, octet, octet, octet),
+      fc.boolean(),
+      (group, parts, reverse) => {
+        const high = (parts[0] * 256 + parts[1]).toString(16);
+        const low = (parts[2] * 256 + parts[3]).toString(16);
+        const prefix = `2606:${group.toString(16)}`;
+        const spellings = [
+          `${prefix}:0:0:0:0:${high}:${low}`,
+          `${prefix}::${high}:${low}`.toUpperCase(),
+          `${prefix}::${parts.join(".")}`,
+        ];
+        if (reverse) spellings.reverse();
+        for (const address of spellings) assertAddress(address, 6, true);
+        const records = spellings.map((address) => ({ address, family: 6 }));
+        assert.deepEqual(validateResolvedAddresses(records), {
+          ok: true,
+          value: [records.at(-1)],
+        });
+      },
+    ),
+    propertyParameters,
   );
 });
 
