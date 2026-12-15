@@ -2,6 +2,9 @@
 
 [![npm version](https://img.shields.io/npm/v/email-verification-api.svg)](https://www.npmjs.com/package/email-verification-api)
 [![CI](https://github.com/philnash/email-verification-api/actions/workflows/ci.yml/badge.svg)](https://github.com/philnash/email-verification-api/actions/workflows/ci.yml)
+[![Node.js version](https://img.shields.io/node/v/email-verification-api.svg)](https://www.npmjs.com/package/email-verification-api)
+[![TypeScript types included](https://img.shields.io/npm/types/email-verification-api.svg)](https://www.npmjs.com/package/email-verification-api)
+[![License](https://img.shields.io/npm/l/email-verification-api.svg)](LICENSE)
 
 The [Email Verification API](https://github.com/WICG/email-verification) is a proposed standard to help users verify their email addresses without having to send one time passwords (OTPs) or magic links.
 
