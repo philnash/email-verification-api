@@ -322,7 +322,7 @@ declare const tokenFromBrowser: string;
 declare const nonceForSession: string;
 
 const resolveHost: ResolveHost = async (hostname) => {
-  const addresses = await lookup(hostname, { all: true, verbatim: true });
+  const addresses = await lookup(hostname, { all: true, order: "verbatim" });
   return addresses.flatMap(({ address, family }) =>
     family === 4 || family === 6 ? [{ address, family }] : [],
   );

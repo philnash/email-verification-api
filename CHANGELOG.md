@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CommonJS projects can now load the package with `require()` on Node.js versions that support loading ES modules that way (20.19+ and 22.12+).
 - The package now includes its TypeScript source, so source maps and "go to definition" resolve to the original code.
 
+### Fixed
+
+- Audiences and issuer metadata URLs that contain raw ASCII tabs or newlines are rejected again with zod 4.6 and later. That zod release removes those characters while it validates a URL, so the verifier could accept, for example, an audience of `https://rp.example\t.com` as `https://rp.example.com`. URL fields now keep the value exactly as received, so a leading or trailing space in an audience is also rejected rather than trimmed.
+
 ## [0.3.0] - 2026-12-14
 
 ### Changed

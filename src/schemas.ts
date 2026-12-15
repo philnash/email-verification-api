@@ -7,6 +7,12 @@ import * as z from "zod";
 const base64url = z.base64url().min(1);
 const nonempty = z.string().min(1);
 const epochSeconds = z.number().int().nonnegative();
+// Validate URLs without rewriting them. url trims its output and, from zod
+// 4.6, also deletes ASCII tabs and newlines, which would hide raw characters
+// from the whitespace and control checks in later verification stages.
+const url = z.string().refine((value) => URL.canParse(value), {
+  error: "Invalid URL",
+});
 
 export const DisclosureTupleSchema = z.union([
   z.tuple([z.string(), z.unknown()]),
@@ -22,7 +28,7 @@ const CommonPublicJwkProperties = {
   x5c: z.array(nonempty).optional(),
   x5t: base64url.optional(),
   "x5t#S256": base64url.optional(),
-  x5u: z.url().optional(),
+  x5u: url.optional(),
 };
 
 const privateJwkParameters = [
@@ -103,7 +109,7 @@ export const KbHeaderSchema = z.looseObject({
 });
 
 export const KbClaimsSchema = z.looseObject({
-  aud: z.url(),
+  aud: url,
   nonce: nonempty,
   iat: epochSeconds,
   sd_hash: base64url,
@@ -171,7 +177,7 @@ export function normalizeDefaultLookupAddresses(
 export const defaultResolveHost: ResolveHost = async (hostname) => {
   const addresses = await nodeLookup(hostname, {
     all: true,
-    verbatim: true,
+    order: "verbatim",
   });
   return normalizeDefaultLookupAddresses(addresses);
 };
@@ -223,7 +229,7 @@ export const ExpectedValuesInputSchema = z.object({
   token: ParsedTokenSchema,
   email: z.email(),
   nonce: nonempty,
-  audience: z.url(),
+  audience: url,
   maxTokenAgeSeconds: timingSeconds.default(300),
   clockToleranceSeconds: timingSeconds.default(60),
   now: ClockSchema,
@@ -232,7 +238,7 @@ export const ExpectedValuesInputSchema = z.object({
 export const ExpectedValuesValidatedTokenSchema = z.object({
   token: ParsedTokenSchema,
   email: z.email(),
-  audience: z.url(),
+  audience: url,
   maxTokenAgeSeconds: timingSeconds,
   clockToleranceSeconds: timingSeconds,
   nowEpochSeconds: epochSeconds,
@@ -251,8 +257,8 @@ export const DnsVerifiedTokenSchema = z.object({
 export const IssuerMetadataSchema = z.looseObject({
   // Preserve the exact string for comparison with the discovery origin.
   issuer: nonempty,
-  issuance_endpoint: z.url(),
-  jwks_uri: z.url(),
+  issuance_endpoint: url,
+  jwks_uri: url,
   signing_alg_values_supported: z
     .array(nonempty.refine((value) => value !== "none"))
     .min(1)
@@ -271,7 +277,7 @@ export const IssuerVerifiedTokenSchema = z.object({
 export const VerifiedEmailSchema = z.object({
   email: z.email(),
   issuer: nonempty,
-  audience: z.url(),
+  audience: url,
   issuedAt: z.object({
     evt: epochSeconds,
     keyBinding: epochSeconds,
@@ -283,7 +289,7 @@ export const VerifyEmailTokenInputSchema = z.object({
   token: nonempty,
   nonce: nonempty,
   email: z.email(),
-  audience: z.url(),
+  audience: url,
   maxTokenAgeSeconds: timingSeconds.default(300),
   clockToleranceSeconds: timingSeconds.default(60),
   fetch: FetchSchema.optional().transform((value) => value ?? globalThis.fetch),

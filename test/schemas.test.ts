@@ -249,6 +249,39 @@ void describe("runtime schemas", () => {
     }
   });
 
+  void it("preserves raw URL strings so later stages can reject whitespace and controls", () => {
+    const rawUrls = [
+      "https://rp.example\t.com",
+      "https://rp.example\n.com",
+      "https://rp.example\r.com",
+      " https://rp.example.com",
+      "https://rp.example.com ",
+    ];
+
+    for (const url of rawUrls) {
+      assert.equal(
+        KbClaimsSchema.parse({
+          aud: url,
+          nonce: "nonce",
+          iat: 1_800_000_000,
+          sd_hash: "c2RfaGFzaA",
+        }).aud,
+        url,
+      );
+      const metadata = IssuerMetadataSchema.parse({
+        ...issuerMetadata,
+        issuance_endpoint: url,
+        jwks_uri: url,
+      });
+      assert.equal(metadata.issuance_endpoint, url);
+      assert.equal(metadata.jwks_uri, url);
+      assert.equal(
+        PublicJwkSchema.parse({ ...publicOkpJwk, x5u: url }).x5u,
+        url,
+      );
+    }
+  });
+
   void it("keeps raw EVT extensions while requiring its standard claim boundary", () => {
     const rawClaims = EvtRawClaimsSchema.parse({
       ...evtClaims,
@@ -423,7 +456,7 @@ void describe("runtime schemas", () => {
       assert.deepEqual(await resolveHost("example.test"), addresses);
       assert.deepEqual(
         lookup.mock.calls.map((call) => call.arguments),
-        [["example.test", { all: true, verbatim: true }]],
+        [["example.test", { all: true, order: "verbatim" }]],
       );
     } finally {
       lookup.mock.restore();
